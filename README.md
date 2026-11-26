@@ -151,6 +151,10 @@ For provider extensions, use names like `provider-kimi`, `provider-opencode-zen`
 just open purpose-gate minimal tool-counter-widget
 ```
 
+### Images through CPAMC
+
+Close Pi and Nano Desktop, then run `python3 scripts/enable-cpamc-images.py` if CPAMC is already configured locally. The script enables images for Sol, Luna, and Astra in your Pi agent directory (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`) and updates the Astra selection to `cpamc/gpt-6.2-astra`. It leaves provider credentials local. Reopen Nano Desktop and select the updated model.
+
 ### Caveman Mode
 
 Caveman is best connected to Pi as a prompt/style extension, not a provider: upstream caveman has no HTTP API or model backend, it is a rules/skills layer that reduces output tokens.
