@@ -155,6 +155,39 @@ just open purpose-gate minimal tool-counter-widget
 
 Close Pi and Nano Desktop, then run `python3 scripts/enable-cpamc-images.py` if CPAMC is already configured locally. The script enables images for Sol, Luna, and Astra in your Pi agent directory (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`) and updates the Astra selection to `cpamc/gpt-6.2-astra`. It leaves provider credentials local. Reopen Nano Desktop and select the updated model.
 
+### Computer Use on Terra
+
+`computer-use-terra` keeps screen control off the main chat model. The main model
+delegates to a subagent running `cpamc/gpt-6.1-terra`, and only that subagent
+looks at screenshots, clicks, scrolls, types and presses keys.
+
+Requirements:
+
+- Linux with an X11 session (`DISPLAY` set; Wayland is not supported)
+- `xwd`, `ffmpeg`, `xclip`, `xwininfo`, `xprop` and `libXtst`
+- a configured `cpamc` provider (the local CLI Proxy / SSH tunnel)
+
+Install into `~/.pi/agent` (or `PI_CODING_AGENT_DIR`):
+
+```bash
+python3 scripts/install-computer-use-terra.py
+```
+
+The installer copies the skill and the `cua` helper, adds
+`cpamc/gpt-6.1-terra` with image input to `models.json`, enables it in
+`settings.json`, removes the direct `openai-codex/gpt-6.1-terra` selection, and
+adds the delegation rule to `AGENTS.md`. It backs up every file it changes and
+never reads or writes `auth.json`.
+
+Open a new chat after installing. Then ask for a screen task normally; the main
+model delegates it to Terra. To force the skill, use
+`/skill:computer-use-terra`.
+
+The helper works on one window at a time: list windows, take a native-size
+screenshot, read it, perform one action, then verify with a new screenshot.
+It refuses terminals, Nano Desktop and password managers by default and stops
+when the target window does not take focus.
+
 ### Caveman Mode
 
 Caveman is best connected to Pi as a prompt/style extension, not a provider: upstream caveman has no HTTP API or model backend, it is a rules/skills layer that reduces output tokens.

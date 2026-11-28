@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""X11 computer-use helper for Pi subagents.
+
+Subcommands:
+  windows [--all] [--json]
+  info <window-id>
+  active
+  shot <window-id> <out.png> [--crop X,Y,W,H] [--scale WIDTH]
+  focus <window-id>
+  move <window-id> <x> <y>
+  click <window-id> <x> <y> [--button N] [--double]
+  scroll <window-id> <x> <y> <lines>
+  key <window-id> <combo>          e.g. Enter, ctrl+a, ctrl+shift+t
+  type <window-id> <text>          pastes through the X clipboard (Unicode safe)
+
+Coordinates are window-relative pixels from `shot`. The helper raises and
+focuses the window before every action. It is intentionally stateless.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+if not os.environ.get("DISPLAY"):
+    sys.exit("cua: DISPLAY is not set (X11 only)")
+
+X11 = ctypes.CDLL("libX11.so.6")
+XTST = ctypes.CDLL("libXtst.so.6")
+
+X11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X11.XOpenDisplay.restype = ctypes.c_void_p
+X11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+X11.XFlush.argtypes = [ctypes.c_void_p]
+X11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+X11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+X11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+X11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+X11.XKeysymToKeycode.restype = ctypes.c_uint
+X11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+X11.XStringToKeysym.restype = ctypes.c_ulong
+
+XTST.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+XTST.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+XTST.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+
+DISPLAY = X11.XOpenDisplay(None)
+if not DISPLAY:
+    sys.exit("cua: cannot open X display")
+
+# Windows that must not be driven by an agent. They stay hidden unless --all.
+BLOCKED_APPS = {
+    "piui-desktop", "nanodesktop", "nano-desktop", "dev.piui.desktop",
+    "gnome-terminal", "gnome-terminal-server", "org.gnome.terminal",
+    "konsole", "xterm", "kitty", "alacritty", "wezterm", "tilix",
+    "xfce4-terminal", "ptyxis", "org.gnome.console",
+    "keepassxc", "1password", "bitwarden",
+}
+
+KEYS = {
+    "enter": "Return", "return": "Return", "escape": "Escape", "esc": "Escape",
+    "tab": "Tab", "backspace": "BackSpace", "space": "space",
+    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+    "home": "Home", "end": "End", "pageup": "Prior", "pagedown": "Next",
+    "delete": "Delete", "insert": "Insert",
+}
+MODIFIERS = {"ctrl": "Control_L", "control": "Control_L", "alt": "Alt_L", "shift": "Shift_L", "super": "Super_L"}
+
+
+def run(args: list[str]) -> str:
+    p = subprocess.run(args, text=True, capture_output=True)
+    if p.returncode != 0:
+        raise SystemExit(f"cua: {args[0]} failed: {p.stderr.strip() or p.stdout.strip()}")
+    return p.stdout
+
+
+def window_ids() -> list[int]:
+    out = run(["xprop", "-root", "_NET_CLIENT_LIST"])
+    m = re.search(r"# (.*)", out)
+    if not m:
+        return []
+    return [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", m.group(1))]
+
+
+def prop(wid: int, name: str) -> str:
+    try:
+        out = run(["xprop", "-id", hex(wid), name])
+    except SystemExit:
+        return ""
+    if "=" not in out:
+        return ""
+    value = out.split("=", 1)[1].strip()
+    return value.strip('"')
+
+
+def geometry(wid: int) -> dict | None:
+    try:
+        out = run(["xwininfo", "-id", hex(wid)])
+    except SystemExit:
+        return None
+    def num(label: str) -> int:
+        m = re.search(rf"{re.escape(label)}:\s*(-?\d+)", out)
+        return int(m.group(1)) if m else 0
+    state = ""
+    m = re.search(r"Map State:\s*(\S+)", out)
+    if m:
+        state = m.group(1)
+    return {
+        "x": num("Absolute upper-left X"),
+        "y": num("Absolute upper-left Y"),
+        "width": num("Width"),
+        "height": num("Height"),
+        "state": state,
+    }
+
+
+def describe(wid: int) -> dict | None:
+    geo = geometry(wid)
+    if not geo or geo["width"] <= 0 or geo["height"] <= 0 or geo["state"] != "IsViewable":
+        return None
+    app = prop(wid, "WM_CLASS") or prop(wid, "_GTK_APPLICATION_ID")
+    app = app.split(",")[-1].strip().strip('"').lower() if app else ""
+    title = prop(wid, "_NET_WM_NAME") or prop(wid, "WM_NAME")
+    return {"id": hex(wid), "app": app, "title": title, **geo}
+
+
+def all_windows(include_blocked: bool = False) -> list[dict]:
+    result = []
+    for wid in window_ids():
+        item = describe(wid)
+        if not item:
+            continue
+        if not include_blocked and item["app"] in BLOCKED_APPS:
+            continue
+        result.append(item)
+    return result
+
+
+def find(wid_text: str) -> dict:
+    wid = int(wid_text, 16) if wid_text.lower().startswith("0x") else int(wid_text)
+    item = describe(wid)
+    if not item:
+        raise SystemExit(f"cua: window {wid_text} is not a visible window")
+    return item
+
+
+def focus(item: dict) -> None:
+    wid = int(item["id"], 16)
+    X11.XRaiseWindow(DISPLAY, wid)
+    X11.XSetInputFocus(DISPLAY, wid, 1, 0)  # RevertToParent, CurrentTime
+    X11.XSync(DISPLAY, 0)
+    time.sleep(0.15)
+
+
+def active_id() -> str:
+    out = run(["xprop", "-root", "_NET_ACTIVE_WINDOW"])
+    m = re.search(r"# (0x[0-9a-fA-F]+)", out)
+    return m.group(1).lower() if m else ""
+
+
+def require_focus(item: dict) -> None:
+    if active_id() != item["id"].lower():
+        raise SystemExit(f"cua: {item['id']} did not take focus; inspect the screen and retry")
+
+
+def keysym(name: str) -> int:
+    code = X11.XStringToKeysym(name.encode())
+    if not code:
+        raise SystemExit(f"cua: unknown key {name!r}")
+    return code
+
+
+def tap(code: int) -> None:
+    keycode = X11.XKeysymToKeycode(DISPLAY, code)
+    if not keycode:
+        raise SystemExit("cua: key is not in the current X keymap")
+    XTST.XTestFakeKeyEvent(DISPLAY, keycode, 1, 0)
+    XTST.XTestFakeKeyEvent(DISPLAY, keycode, 0, 0)
+    X11.XSync(DISPLAY, 0)
+
+
+def chord(combo: str) -> None:
+    parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+    if not parts:
+        raise SystemExit("cua: empty key")
+    mods = [MODIFIERS[p] for p in parts[:-1] if p in MODIFIERS]
+    if len(mods) != len(parts) - 1:
+        unknown = [p for p in parts[:-1] if p not in MODIFIERS]
+        raise SystemExit(f"cua: unknown modifier(s): {', '.join(unknown)}")
+    key = KEYS.get(parts[-1], parts[-1])
+    codes = [keysym(m) for m in mods]
+    pressed = []
+    try:
+        for code in codes:
+            keycode = X11.XKeysymToKeycode(DISPLAY, code)
+            XTST.XTestFakeKeyEvent(DISPLAY, keycode, 1, 0)
+            pressed.append(keycode)
+        time.sleep(0.03)
+        tap(keysym(key))
+        time.sleep(0.05)
+    finally:
+        for keycode in reversed(pressed):
+            XTST.XTestFakeKeyEvent(DISPLAY, keycode, 0, 0)
+        X11.XSync(DISPLAY, 0)
+
+
+def button(item: dict, x: int, y: int, number: int = 1, double: bool = False) -> None:
+    focus(item)
+    require_focus(item)
+    XTST.XTestFakeMotionEvent(DISPLAY, -1, item["x"] + x, item["y"] + y, 0)
+    X11.XSync(DISPLAY, 0)
+    time.sleep(0.1)
+    presses = 2 if double else 1
+    for _ in range(presses):
+        XTST.XTestFakeButtonEvent(DISPLAY, number, 1, 0)
+        XTST.XTestFakeButtonEvent(DISPLAY, number, 0, 0)
+        X11.XSync(DISPLAY, 0)
+        if double:
+            time.sleep(0.08)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="cua")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("windows")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("info")
+    p.add_argument("window")
+
+    sub.add_parser("active")
+
+    p = sub.add_parser("shot")
+    p.add_argument("window")
+    p.add_argument("out")
+    p.add_argument("--crop")
+    p.add_argument("--scale", type=int)
+    p.add_argument("--no-focus", action="store_true", help="do not raise/focus first (may capture a covering window)")
+
+    for name in ("focus", "move", "click", "scroll", "key", "type"):
+        p = sub.add_parser(name)
+        p.add_argument("window")
+        if name in ("move", "click"):
+            p.add_argument("x", type=int)
+            p.add_argument("y", type=int)
+        elif name == "scroll":
+            p.add_argument("x", type=int)
+            p.add_argument("y", type=int)
+            p.add_argument("lines", type=int)
+        elif name in ("key", "type"):
+            p.add_argument("value")
+        if name == "click":
+            p.add_argument("--button", type=int, default=1)
+            p.add_argument("--double", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "windows":
+        items = all_windows(include_blocked=args.all)
+        if args.json:
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+        else:
+            for item in items:
+                print(f"{item['id']}  {item['app'] or '?':<24}  {item['width']}x{item['height']}+{item['x']}+{item['y']}  {item['title']}")
+        return 0
+
+    if args.cmd == "active":
+        print(active_id())
+        return 0
+
+    item = find(args.window)
+
+    if args.cmd == "info":
+        print(json.dumps(item, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "shot":
+        if not shutil.which("xwd") or not shutil.which("ffmpeg"):
+            raise SystemExit("cua: xwd and ffmpeg are required")
+        if not args.no_focus:
+            focus(item)
+            require_focus(item)
+        out = Path(args.out).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix="cua-shot-")) / "window.xwd"
+        try:
+            run(["xwd", "-silent", "-id", item["id"], "-out", str(tmp)])
+            vf = []
+            if args.crop:
+                x, y, w, h = [int(v) for v in args.crop.split(",")]
+                vf.append(f"crop={w}:{h}:{x}:{y}")
+            if args.scale:
+                vf.append(f"scale={args.scale}:-1")
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(tmp), "-frames:v", "1"]
+            if vf:
+                cmd += ["-vf", ",".join(vf)]
+            cmd.append(str(out))
+            run(cmd)
+        finally:
+            shutil.rmtree(tmp.parent, ignore_errors=True)
+        print(out)
+        return 0
+
+    if args.cmd == "focus":
+        focus(item)
+        require_focus(item)
+        print(f"focused {item['id']}")
+        return 0
+
+    if args.cmd == "move":
+        focus(item)
+        require_focus(item)
+        XTST.XTestFakeMotionEvent(DISPLAY, -1, item["x"] + args.x, item["y"] + args.y, 0)
+        X11.XSync(DISPLAY, 0)
+        print(f"moved to {args.x},{args.y}")
+        return 0
+
+    if args.cmd == "click":
+        button(item, args.x, args.y, args.button, args.double)
+        print(f"clicked {args.x},{args.y} button {args.button}")
+        return 0
+
+    if args.cmd == "scroll":
+        focus(item)
+        require_focus(item)
+        XTST.XTestFakeMotionEvent(DISPLAY, -1, item["x"] + args.x, item["y"] + args.y, 0)
+        key = 5 if args.lines > 0 else 4
+        for _ in range(abs(args.lines)):
+            XTST.XTestFakeButtonEvent(DISPLAY, key, 1, 0)
+            XTST.XTestFakeButtonEvent(DISPLAY, key, 0, 0)
+            X11.XSync(DISPLAY, 0)
+            time.sleep(0.05)
+        print(f"scrolled {args.lines} at {args.x},{args.y}")
+        return 0
+
+    if args.cmd == "key":
+        focus(item)
+        require_focus(item)
+        chord(args.value)
+        print(f"key {args.value}")
+        return 0
+
+    if args.cmd == "type":
+        focus(item)
+        require_focus(item)
+        if not shutil.which("xclip"):
+            raise SystemExit("cua: xclip is required for typing")
+        subprocess.run(["xclip", "-selection", "clipboard"], input=args.value.encode(), check=True)
+        time.sleep(0.1)
+        chord("ctrl+v")
+        print(f"typed {len(args.value)} chars")
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    finally:
+        if DISPLAY:
+            X11.XCloseDisplay(DISPLAY)
