@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { extractTerminalResultFromFile } from "./agent-events.ts";
 
 export type AgentCompletionOutcome = "success" | "error" | "tool-only" | "interrupted";
-export type AgentInterruptionReason = "runtime_budget" | "user_kill" | "parent_shutdown";
+export type AgentInterruptionReason = "runtime_budget" | "user_kill" | "agent_cancel" | "parent_shutdown";
 
 export interface AgentCompletionEnvelope {
 	version: 1;
@@ -35,6 +35,7 @@ export interface CompletionLikeState {
 	status: "running" | "done" | "error";
 	lastAssistantText: string;
 	currentStreamText?: string;
+	checkpoint?: string;
 	lastErrorMessage: string;
 	turnCount: number;
 	toolCount: number;
@@ -82,7 +83,7 @@ export function buildCompletionEnvelope(state: CompletionLikeState, exitCode: nu
 		else if (terminal?.kind === "tool-only") finalText = "";
 	}
 
-	const partialText = interrupted ? state.currentStreamText || state.lastAssistantText || undefined : undefined;
+	const partialText = interrupted ? state.checkpoint || state.currentStreamText || state.lastAssistantText || undefined : undefined;
 
 	return {
 		version: 1,

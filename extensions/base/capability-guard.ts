@@ -15,7 +15,7 @@ import {
 } from "./allowed-tools.ts";
 
 export default function capabilityGuard(pi: ExtensionAPI) {
-	let allowedTools = new Set<string>();
+	let allowedTools = parseAllowedToolsEnv(process.env[ALLOWED_TOOLS_ENV]);
 
 	pi.on("session_start", async (_event, _ctx) => {
 		allowedTools = parseAllowedToolsEnv(process.env[ALLOWED_TOOLS_ENV]);

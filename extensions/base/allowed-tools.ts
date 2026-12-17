@@ -23,28 +23,22 @@ export function buildAllowedToolsEnv(toolList: string[]): Record<string, string>
 	return { [ALLOWED_TOOLS_ENV]: toolList.join(",") };
 }
 
+export function withinParentTools(tools: string[]): boolean {
+	const parentTools = parseAllowedToolsEnv(process.env[ALLOWED_TOOLS_ENV]);
+	if (parentTools.size === 0) return true;
+	return tools.every((tool) => parentTools.has(tool.trim()));
+}
+
 export function buildCapabilityRestrictionPrompt(allowedTools: Set<string>): string {
 	const sortedTools = [...allowedTools].sort();
-	const hasBash = allowedTools.has("bash");
 	const lines: string[] = [
 		"## Capability restriction",
 		`You have access only to: ${sortedTools.join(", ")}. Do not attempt to use other tools.`,
 		"",
-		"## Operational hints",
-		"- If you already know you need multiple files or search results, request all of them in a single response (bundle independent lookups).",
+		"## Sub-agent Protocol (Final Delivery)",
+		"Return a short result, evidence and unresolved issues. For long work, before another tool call you may write one line: CHECKPOINT: finding, evidence, remaining work.",
+		"",
 	];
-
-	if (hasBash) {
-		lines.push("- For repetitive mechanical changes (bulk rename, mass replace, log filtering) use bash/python instead of individual edit calls. Check diff/tests after.");
-	}
-	lines.push("- When the next step depends on the current result, proceed sequentially — do not batch blindly.");
-	lines.push("");
-	lines.push("## Sub-agent Protocol (Final Delivery)");
-	lines.push("Before completing your task, you MUST write a final message to the Orchestrator.");
-	lines.push("- **TL;DR:** One sentence outcome.");
-	lines.push("- **Payload:** The exact code snippets, paths, or data found.");
-	lines.push("- **No Yapping:** NEVER list the tools you used or files you read. Do not say \"I used grep to...\". Just give the raw answer.");
-	lines.push("");
 	return lines.join("\n");
 }
 

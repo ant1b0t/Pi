@@ -1,24 +1,7 @@
 {
-  "high": [
-    {
-      "model": "cpamc/gpt-6.2-sol",
-      "effort": "high"
-    }
-  ],
-  "medium": [
-    {
-      "model": "opencode-go/deepseek-v4.1-flash",
-      "effort": "high"
-    }
-  ],
-  "low": [
-    {
-      "model": "opencode-go/deepseek-v4.1-flash",
-      "effort": "low"
-    },
-    {
-      "model": "cpamc/gpt-6-luna",
-      "effort": "high"
-    }
-  ]
+  "low": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "low" },
+  "medium": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "high" },
+  "high": { "model": "cpamc/gpt-6.2-sol", "effort": "high" },
+  "additionalModels": ["cpamc/gpt-6.1-terra"],
+  "advisor": { "model": "cpamc/gpt-6.3-astra", "effort": "xhigh" }
 }

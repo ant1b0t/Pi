@@ -21,6 +21,13 @@ export interface TagDefinition {
 
 /** Structured tag registry. Keep this as the source of truth for tag metadata. */
 export const TAGS: Readonly<Record<string, TagDefinition>> = {
+	Read: {
+		tag: "Read",
+		tools: ["read", "grep", "find", "ls", "glob"],
+		description: "read, grep, find, ls, glob (default read-only)",
+		enabled: true,
+		advertised: true,
+	},
 	Wr: {
 		tag: "Wr",
 		tools: ["edit", "write", "apply_patch"],
@@ -44,8 +51,8 @@ export const TAGS: Readonly<Record<string, TagDefinition>> = {
 	},
 	Agents: {
 		tag: "Agents",
-		tools: ["agent_spawn", "agent_join", "agent_result", "agent_continue", "agent_list"],
-		description: "agent_spawn, agent_join, agent_result, agent_continue, agent_list",
+		tools: ["agent_spawn", "agent_join", "agent_result", "agent_continue", "agent_cancel", "agent_list"],
+		description: "agent_spawn, agent_join, agent_result, agent_continue, agent_cancel, agent_list",
 		enabled: true,
 		advertised: true,
 	},
@@ -80,7 +87,7 @@ export const ADVERTISED_TAGS_DESCRIPTION = ADVERTISED_TAG_NAMES
 
 const EXTENSION_TOOLSETS = {
 	baseTools: new Set(["web_fetch", "glob", "task", "script_run", "apply_patch", "ask_user", "todo"]),
-	baseAgents: new Set(["agent_spawn", "agent_join", "agent_result", "agent_continue", "agent_list", "agent_wait_any", "agent_wait_all"]),
+	baseAgents: new Set(["agent_spawn", "agent_join", "agent_result", "agent_continue", "agent_cancel", "agent_list", "agent_wait_any", "agent_wait_all"]),
 };
 
 export function parseTags(tags?: string | string[]): string[] {

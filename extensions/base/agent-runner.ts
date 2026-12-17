@@ -25,11 +25,12 @@
 
 import type { ChildProcess } from "node:child_process";
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-	getBuiltinTools,
+	BASE_TOOLS,
 	resolveTagsToTools,
 	toolsNeedBaseAgents,
 	toolsNeedBaseTools,
@@ -75,7 +76,7 @@ export function canonicalizeToolList(toolList: string[]): string[] {
 
 /**
  * Resolve tags to a full string[] of tool names.
- * Defaults to "Bash" tag (base read-only tools + bash).
+ * Defaults to read-only tools when no tags are supplied.
  */
 export function resolveToolsParam(tags?: string | string[]): string[] {
 	if (tags) {
@@ -85,7 +86,7 @@ export function resolveToolsParam(tags?: string | string[]): string[] {
 			return canonicalizeToolList(resolveTagsToTools(valid.join(",")));
 		}
 	}
-	return canonicalizeToolList(resolveTagsToTools("Bash"));
+	return canonicalizeToolList(resolveTagsToTools("Read"));
 }
 
 // ── Session Management ─────────────────────────────────────────────────
@@ -116,14 +117,14 @@ export function makeSessionFile(id: number, cwd: string, subdir = "subagents"): 
 		throw new Error(`Failed to create session directory: ${err.message}`);
 	}
 
-	const sessionFile = path.resolve(dir, `agent-${id}-${Date.now()}.jsonl`);
+	const sessionFile = path.resolve(dir, `agent-${id}-${Date.now()}-${randomUUID()}.jsonl`);
 	const relativeFile = path.relative(projectRoot, sessionFile);
 	if (relativeFile.startsWith("..") || path.isAbsolute(relativeFile)) {
 		throw new Error(`Session file path escapes project root: ${sessionFile}`);
 	}
 
 	// Create empty file immediately so subprocess's existsSync check passes
-	writeFileSync(sessionFile, "", "utf-8");
+	writeFileSync(sessionFile, "", { flag: "wx", mode: 0o600 });
 	return sessionFile;
 }
 
@@ -152,11 +153,20 @@ export function resolvePiCliPath(): string {
 
 // ── Process Kill ───────────────────────────────────────────────────────
 
-/**
- * Kill a process cross-platform.
- * Windows: taskkill /T /F (kills process tree)
- * Unix: SIGTERM
- */
+// Signal a group only for processes we started as group leaders, never the caller's group.
+const ownGroups = new WeakSet<ChildProcess>();
+export function spawnWorker(args: string[], cwd: string, env: NodeJS.ProcessEnv): ChildProcess {
+	const detached = process.platform !== "win32";
+	const proc = spawn(process.execPath, args, { cwd, env, detached, stdio: ["ignore", "pipe", "pipe"], shell: false });
+	if (detached) ownGroups.add(proc);
+	return proc;
+}
+
+function signalWorker(proc: ChildProcess, signal: NodeJS.Signals) {
+	if (ownGroups.has(proc) && proc.pid) process.kill(-proc.pid, signal);
+	else proc.kill(signal);
+}
+
 export function killProcess(proc: ChildProcess): void {
 	try {
 		if (process.platform === "win32") {
@@ -165,7 +175,7 @@ export function killProcess(proc: ChildProcess): void {
 				timeout: 2000,
 			});
 		} else {
-			proc.kill("SIGTERM");
+			signalWorker(proc, "SIGTERM");
 		}
 	} catch {}
 }
@@ -177,9 +187,10 @@ export function killProcess(proc: ChildProcess): void {
  */
 export function scheduleForceKill(proc: ChildProcess): void {
 	if (process.platform !== "win32") {
-		setTimeout(() => {
-			try { proc.kill("SIGKILL"); } catch {}
+		const timer = setTimeout(() => {
+			try { signalWorker(proc, "SIGKILL"); } catch {}
 		}, SIGKILL_DELAY_MS);
+		proc.once("close", () => clearTimeout(timer));
 	}
 }
 
@@ -189,7 +200,7 @@ export function scheduleForceKill(proc: ChildProcess): void {
  * Resolve which Pi extension files to load for a given tool list.
  * Always includes capability-guard.ts.
  * Adds base-tools.ts if toolList contains web_fetch / glob / task.
- * Adds base-agents.ts if toolList contains agent_spawn/join/continue/list.
+ * Adds base-agents.ts if toolList contains agent_spawn/join/continue/cancel/list.
  *
  * Paths are resolved relative to the calling extension file.
  *
@@ -227,8 +238,39 @@ export interface SpawnPiOptions {
 	cwd: string;
 	/** Pass true to add -c (continue existing session history). */
 	isContinuation?: boolean;
+	/** Explicit skill paths to opt in despite --no-skills. */
+	skills?: string[];
 	/** Extra env vars merged into the subprocess environment. */
 	extraEnv?: Record<string, string>;
+}
+
+/** Build the isolated Pi subprocess argv (narrow tools/resources, protected prompt). */
+export function buildPiArgs(opts: SpawnPiOptions): string[] {
+	const piCli = resolvePiCliPath(); // cli.js of the currently running Pi instance
+	const toolList = Array.from(new Set(opts.toolList.map((t) => t.trim()).filter(Boolean)));
+	const toolsArg = toolList.length > 0
+		? toolList.join(",")
+		: canonicalizeToolList(BASE_TOOLS).join(",");
+
+	const args = [
+		piCli,
+		"--mode", "json",
+		"-p",
+		"--session", opts.sessionFile,
+		...(opts.isContinuation ? ["-c"] : []),
+		"--no-extensions",
+		"--no-mcp",
+		"--no-skills",
+		"--no-prompt-templates",
+		...(opts.extensions ?? []).flatMap((e) => ["-e", e]),
+		...(opts.skills ?? []).filter(Boolean).flatMap((skill) => ["--skill", skill]),
+		"--tools", toolsArg,
+		"--thinking", opts.thinkingLevel ?? "off",
+	];
+	if (opts.model) args.push("--model", opts.model);
+	// Stop option parsing so a task beginning with "-" is never treated as a flag.
+	args.push("--", opts.task.startsWith("@") ? `Task: ${opts.task}` : opts.task);
+	return args;
 }
 
 /**
@@ -244,32 +286,13 @@ export interface SpawnPiOptions {
  */
 export function spawnPiProcess(opts: SpawnPiOptions): ChildProcess {
 	const piCli = resolvePiCliPath(); // cli.js of the currently running Pi instance
-	const builtin = getBuiltinTools(opts.toolList);
-	const toolsArg = builtin.length > 0 ? builtin.join(",") : "read,grep,find,ls";
+	const args = buildPiArgs(opts);
 
-	const args = [
-		piCli,
-		"--mode", "json",
-		"-p",
-		"--session", opts.sessionFile,
-		...(opts.isContinuation ? ["-c"] : []),
-		...opts.extensions.flatMap((e) => ["-e", e]),
-		"--tools", toolsArg,
-		"--thinking", opts.thinkingLevel ?? "off",
-	];
-	if (opts.model) args.push("--model", opts.model);
-	args.push(opts.task);
-
-	return spawn(process.execPath, args, {
-		cwd: opts.cwd,
-		stdio: ["ignore", "pipe", "pipe"],
-		env: {
-			...process.env,
-			PI_CLI_PATH: piCli,
-			...buildAllowedToolsEnv(opts.toolList),
-			...opts.extraEnv,
-		},
-		shell: false,
+	return spawnWorker(args, opts.cwd, {
+		...process.env,
+		...opts.extraEnv,
+		PI_CLI_PATH: piCli,
+		...buildAllowedToolsEnv(opts.toolList),
 	});
 }
 

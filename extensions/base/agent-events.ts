@@ -52,13 +52,24 @@ export interface AgentTerminalResult {
  * Minimal state interface required by parseAgentEvent.
  * SubAgentState in base-agents.ts satisfies this automatically.
  */
+export interface RunProgress {
+	lastToolOkAt?: number;
+	lastWriteAt?: number;
+	checkpointAt?: number;
+	providerErrors?: number;
+	repeatedError?: boolean;
+	lastProviderErrorAt?: number;
+}
+
 export interface MutableAgentState {
+	progress?: RunProgress;
 	turnCount: number;
 	toolCount: number;
 	lastAssistantText: string;
 	lastErrorMessage: string;
 	/** Streaming text accumulator — cleared on message_end */
 	currentStreamText: string;
+	checkpoint?: string;
 	lastTool?: { name: string; args: string };
 }
 
@@ -150,7 +161,7 @@ export function extractTerminalResult(messages: any[]): AgentTerminalResult {
 		if (msg.role === "assistant") {
 			// Check for text first
 			const text = getTextFromContent(msg.content);
-			if (text) return { kind: "text", text, hasToolResults };
+			if (text && !/^CHECKPOINT:/i.test(text.trim())) return { kind: "text", text, hasToolResults };
 
 			// Check for tool calls (tool-only pattern)
 			if (Array.isArray(msg.content)) {
@@ -282,6 +293,14 @@ export function parseAgentEvent(ev: any, state: MutableAgentState): void {
 		return;
 	}
 
+	// Observe completed operations only. No shell inference, file scanning or raw payloads.
+	if (ev.type === "tool_execution_end" && ev.isError === false) {
+		const progress = state.progress ??= {};
+		progress.lastToolOkAt = Date.now();
+		if (["write", "edit", "apply_patch"].includes(ev.toolName)) progress.lastWriteAt = progress.lastToolOkAt;
+		return;
+	}
+
 	// ── message_end: finalize the turn ──────────────────────────────
 	if (ev.type === "message_end") {
 		const msg = ev.message;
@@ -292,10 +311,20 @@ export function parseAgentEvent(ev: any, state: MutableAgentState): void {
 			const streamText = state.currentStreamText.trim();
 			const contentText = getTextFromContent(msg.content);
 			const finalText = streamText || contentText;
-			if (finalText) state.lastAssistantText = finalText;
-
-			// Capture error message if present
-			if (msg.errorMessage) state.lastErrorMessage = msg.errorMessage as string;
+			if (finalText && !/^CHECKPOINT:/i.test(finalText.trim())) state.lastAssistantText = finalText;
+			// A brief, explicitly labelled finding can survive an interrupted later turn.
+			const checkpoint = finalText.match(/^CHECKPOINT:\s*(.+)$/im)?.[1]?.trim();
+			const previousError = state.lastErrorMessage;
+			state.lastErrorMessage = msg.errorMessage || (msg.stopReason === "error" ? "Model error" : "");
+			if (state.lastErrorMessage && msg.stopReason !== "aborted") {
+				const progress = state.progress ??= {};
+				progress.repeatedError = Boolean(previousError);
+				progress.providerErrors = (progress.providerErrors ?? 0) + 1;
+				progress.lastProviderErrorAt = Date.now();
+			} else if (checkpoint && checkpoint !== state.checkpoint) {
+				state.checkpoint = checkpoint.slice(0, 1200);
+				(state.progress ??= {}).checkpointAt = Date.now();
+			}
 
 			// Count tool calls
 			for (const p of (msg.content || [])) {

@@ -1,3 +1,4 @@
+import { ORCHESTRATOR_GUIDANCE } from "./development-guidance.ts";
 /**
  * BaseAgents — Sub-Agent Orchestration for Pi
  *
@@ -37,15 +38,18 @@ import { Type } from "@sinclair/typebox";
 import type { ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { ADVERTISED_TAGS_DESCRIPTION, resolveTagsToTools } from "./agent-tags.ts";
+import { ADVERTISED_TAGS_DESCRIPTION } from "./agent-tags.ts";
+import { randomUUID } from "node:crypto";
+import { accessFailure, blockRoute, planRoute, resetRoutes, TIER_DESCRIPTION, EFFORT_DESCRIPTION } from "./delegation-route.ts";
+import { createRunStats, type RunStats } from "./agent-stats.ts";
 import { validateDelegationPrompt } from "./delegation-guard.ts";
-import { invalidArgument } from "./tool-contract.ts";
+import { invalidArgument, notFound, ToolContractError } from "./tool-contract.ts";
 import { ALLOWED_TOOLS_ENV, buildAllowedToolsEnv } from "./allowed-tools.ts";
 import { getCompletionFilePath, persistCompletionEnvelope, readCompletionEnvelope, type AgentInterruptionReason } from "./agent-completion.ts";
 import { buildPhaseGuidance, normalizePhase, type AgentWorkPhase, validatePhaseTransition } from "./coordinator-mode.ts";
 import { buildForkContextPrompt, normalizeForkContextMode, normalizeSpawnMode, type AgentSpawnMode, type ForkContextMode } from "./fork-context.ts";
 import {
-	parseAgentEvent,
+	parseAgentEvent, type RunProgress,
 	parseSessionFile,
 	extractTerminalResultFromFile,
 	type HistoryItem,
@@ -68,12 +72,8 @@ import {
 	spawnPiProcess,
 } from "./agent-runner.ts";
 import {
-	loadModelTiers,
-	resolveModelSelection,
-	currentModelString,
-	modelLabel,
+	THINKING_LEVELS,
 	type ModelTier,
-	type ModelTiers,
 	type ThinkingLevel,
 } from "./model-tiers.ts";
 
@@ -106,7 +106,13 @@ interface SubAgentState {
 	/** Original tags passed at spawn (e.g. "Bash,Web" or ["Bash", "Web"]), for display. */
 	tags?: string | string[];
 	/** Resolved model string used for this agent (e.g. "anthropic/claude-haiku-3-5"). */
-	model?: string;
+	model: string;
+	source: string;
+	jobId: string;
+	stats?: RunStats;
+	checkpoint?: string;
+	progress?: RunProgress;
+	warnedAboutErrors?: boolean;
 	/** Effort selected together with the model; retained on continuation. */
 	thinkingLevel: ThinkingLevel;
 	/** Tier that was requested ("high" | "medium" | "low"), for display purposes. */
@@ -138,8 +144,10 @@ const FormatEnum = Type.String({
 });
 
 const TierEnum = Type.String({
-	description: 'Model tier and thinking level. Allowed: "high" | "medium" | "low". Omit to inherit parent model with thinking off.',
+	description: TIER_DESCRIPTION,
 });
+
+const EffortEnum = Type.String({ enum: [...THINKING_LEVELS], description: EFFORT_DESCRIPTION });
 
 const NotifyEnum = Type.String({
 	description: 'Notification mode. Allowed: "off" | "ui" | "turn"',
@@ -160,10 +168,11 @@ const ForkContextEnum = Type.String({
 const AgentSpawnParams = Type.Object({
 	task: Type.String({ description: "Task description" }),
 	name: Type.Optional(Type.String({ description: "Name (e.g. researcher)" })),
+	effort: Type.Optional(EffortEnum),
 	tags: Type.Optional(Type.String({ description: `Capability tags as comma-separated string: ${ADVERTISED_TAGS_DESCRIPTION}. (read, glob, grep, ls, find are ALWAYS included)` })),
 	format: Type.Optional(FormatEnum),
 	tier: Type.Optional(TierEnum),
-	model: Type.Optional(Type.String({ description: "Explicit model string (overrides tier)" })),
+	model: Type.Optional(Type.String({ description: "Exact provider/id or advisor (read-only, confirmation required)." })),
 	notify: Type.Optional(NotifyEnum),
 	phase: Type.Optional(PhaseEnum),
 	mode: Type.Optional(SpawnModeEnum),
@@ -190,10 +199,11 @@ const AgentResultParams = Type.Object({
 const AgentContinueParams = Type.Object({
 	id: Type.Number({ description: "Agent ID" }),
 	prompt: Type.String({ description: "New instructions" }),
+	effort: Type.Optional(EffortEnum),
 	tags: Type.Optional(Type.String({ description: `Capability tags as comma-separated string: ${ADVERTISED_TAGS_DESCRIPTION}. (read, glob, grep, ls, find are ALWAYS included)` })),
 	format: Type.Optional(FormatEnum),
 	tier: Type.Optional(TierEnum),
-	model: Type.Optional(Type.String({ description: "Explicit model string (overrides tier)" })),
+	model: Type.Optional(Type.String({ description: "Exact provider/id or advisor (read-only, confirmation required)." })),
 	notify: Type.Optional(NotifyEnum),
 	phase: Type.Optional(PhaseEnum),
 	runtimeBudgetMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647, description: "Maximum runtime in ms. 0 clears the deadline; omitted inherits the prior budget." })),
@@ -208,77 +218,6 @@ const AgentWaitParams = Type.Object({
 });
 
 const AgentListParams = Type.Object({});
-
-// ── Guidance injected into system prompt ──────────────────────────────
-//
-// Uses RISEN-style structure (Expectation + Narrowing) for orchestrator behavior.
-// Without explicit completion criteria, agents over-deliver and scope-creep.
-// See: RISEN framework, Ralph exit gates, declare_task_succeeded patterns.
-
-const ORCHESTRATOR_GUIDANCE = `
-## Agents
-spawn: async, parallel task → ID (immediate)
-join: wait for agent → output (default wait timeout 20min; timeout never kills agent, Escape cancels)
-result: read completion result of a finished agent without waiting
-continue: resume session (history preserved, turn+1)
-list: all agents + status
-spawn/continue runtimeBudgetMs: 0 disables deadline; omitted continuation inherits prior budget
-wait timeoutMs only stops waiting; runtime-budget expiry interrupts agent; inspect partial output before resuming
-CLI: /agents, /aenter <id>, /akill <id>, /acont <id> <prompt>, /aclear
-
-## Model tiers
-Choose the lowest tier that can reliably complete the delegated subtask. The parent model is the lead decision-maker: delegate evidence gathering and bounded engineering work to low/medium, then synthesize important decisions in the parent. Do not mirror the parent model's strength in every sub-agent.
-
-low: Preferred for reconnaissance and bounded execution: locating or extracting facts, reading many files with a clear question, narrow research, summaries, formatting, lint fixes, mechanical edits, straightforward tests, simple local fixes, and other work with cheap verification. Large input, many files, or long context alone do not require a higher tier.
-medium: Default for nearly all non-trivial delegation: multi-file investigation, standard feature implementation, architecture analysis, synthesis of several sources, debugging with multiple hypotheses, code review, security review, non-trivial tests, and adaptive tool loops. Trust medium to produce recommendations; the parent model reviews and makes final high-impact decisions. Code review, architecture review, final-pipeline review, verification, and read-only audits are medium territory: spawn medium agents to gather findings per area, then synthesize in the parent. Do not escalate these to high based on the word "review", "architecture", or "security" alone.
-high: Exceptional only. Use for a narrowly scoped problem that genuinely needs a second frontier-level reasoning pass and cannot be handled well by the parent plus medium agents—for example, a medium attempt failed on an unusually subtle root cause, conflicting medium analyses cannot be reconciled, or an independent review is required for an exceptionally high-stakes security/data invariant. Do not use high merely because a task involves architecture, planning, ambiguity, multiple modules, or costly mistakes. A broad task (read many files, review a branch) is a signal to split or use medium, never to use high.
-
-Prefer decomposing difficult work into low/medium subtasks over spawning high. Escalate to high only after a concrete reason is observed, not pre-emptively. When the parent model is already high-capability, it should normally perform the final reasoning itself.
-
-## Phased orchestration
-Use phase labels when the workflow is naturally split:
-- research — investigate, map code, compare options, gather evidence
-- implementation — make the change, write code, update tests/docs
-- verification — validate behavior, review diffs, run checks, summarize risks
-Prefer passing prior phase output into the next phase explicitly.
-
-## Fork context mode
-agent_spawn supports mode=fork for contextual side-workers.
-- fresh — default isolated sub-agent with an empty session
-- fork — injects a compact snapshot of recent parent conversation into the delegated task
-Use fork only when the worker needs recent conversational context. Prefer fresh when isolation is better.
-
-## Bounded orchestration
-Prefer delegation for focused investigation, independent parallel work, or context-heavy analysis. Handle trivial, self-contained work directly; file count alone is not a reason to delegate.
-
-- Split large work by independently verifiable outcomes, not whole layers ("implement all backend") or arbitrary tiny steps. Keep a coherent change and its focused tests together; don't hand one worker the entire feature, integration, and verification pipeline.
-- Give each worker the deliverable, relevant findings/contracts, ownership boundaries or allowed files, non-goals, checks, and stop criteria. Ask for changed files, verification evidence, blockers, and remaining work. If scope grows, have the worker report a checkpoint rather than silently absorb more work.
-- Run independent work in parallel, usually 2–3 workers when useful, not a quota. Establish shared contracts first; keep dependencies sequential. Avoid overlapping edits; assign shared files one owner. Serialize heavy builds/tests that share workspace resources.
-- The parent owns scope, coordination, integration, and final verification. While workers run, do non-overlapping work. Collect each relevant result, inspect the actual diff, reconcile interfaces, and verify the combined behavior; worker success alone is not integration evidence.
-
-## Agent operations
-- **agent_spawn is the primary delegation tool:** Prefer it over disposable task for non-trivial work needing follow-up.
-- Default notifications are UI-only. Set notify="turn" when background completion should wake the parent; still collect and verify the result. A wait timeout is not a failed task: don't restart or duplicate a running worker.
-- **Use agent_join** when you need a result. It now returns diagnostic info if no text summary exists.
-- **Use agent_result** to inspect a finished agent later without blocking.
-- **Use join:true on agent_wait_any / agent_wait_all** when you want waiting + retrieval in one step.
-- **Do not leave finished agents unjoined** if their work matters to the answer.
-- For very long outputs, prefer agent_join or wait(join:true) with artifact:true to save the full result to a file and keep chat context small.
-- With independent workers, prefer agent_wait_any(join:true) and start dependent work as inputs arrive. Use agent_wait_all for a real integration barrier, not by habit.
-- Return bounded fixes to the same worker via agent_continue when its context remains useful. Use a fresh worker for independent review or different expertise, not to repeat completed investigation.
-- After compaction or if you are unsure which agents are still active, call agent_list first to restore agent state.
-- /aclear only hides finished widgets. Hidden agents keep their IDs, history and results: reuse agent_result/agent_continue instead of spawning duplicates.
-- If agent_join reports no final output (e.g. tool-only or error), do not hallucinate results.
-
-## agent_spawn vs task
-- **agent_spawn:** Default choice for non-trivial delegation. Persistent session, tier routing, parallel fan-out, explicit join, and continuation support.
-- **task:** Reserve for cheap, disposable, one-shot work where you only need a quick answer and do not expect follow-up or continuation.
-- If you may need to build on the result later, use agent_spawn instead of task.
-
-## Orchestrator Rules
-- Deliver ONE final synthesis to the user. Do not create artifacts unless asked.
-- Narrowing: Produce only what was requested. No supplemental summaries or indices.
-`.trim();
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
@@ -334,41 +273,30 @@ function normalizeMetaPart(part: unknown): string | undefined {
 	return undefined;
 }
 
-function getAgentMetaParts(meta: {
+type AgentMeta = {
+	thinkingLevel?: string;
+	source?: string;
 	tier?: string;
 	model?: string;
 	tags?: string | string[];
 	phase?: AgentWorkPhase;
 	spawnMode?: AgentSpawnMode;
 	forkContextMode?: ForkContextMode;
-}): string[] {
+};
+function getAgentMetaParts(meta: AgentMeta): string[] {
 	const modePart = meta.spawnMode === "fork"
 		? `fork:${meta.forkContextMode || "recent"}`
 		: undefined;
-	return [meta.tier, modelLabel(meta.model), meta.tags, meta.phase, modePart]
+	return [meta.tier, meta.model, meta.thinkingLevel, meta.source, meta.tags, meta.phase, modePart]
 		.map((part) => normalizeMetaPart(part))
 		.filter((part): part is string => Boolean(part));
 }
 
-function formatAgentMetaInline(meta: {
-	tier?: string;
-	model?: string;
-	tags?: string | string[];
-	phase?: AgentWorkPhase;
-	spawnMode?: AgentSpawnMode;
-	forkContextMode?: ForkContextMode;
-}): string {
+function formatAgentMetaInline(meta: AgentMeta): string {
 	return getAgentMetaParts(meta).join(" · ");
 }
 
-function formatAgentMetaBracketed(meta: {
-	tier?: string;
-	model?: string;
-	tags?: string | string[];
-	phase?: AgentWorkPhase;
-	spawnMode?: AgentSpawnMode;
-	forkContextMode?: ForkContextMode;
-}): string {
+function formatAgentMetaBracketed(meta: AgentMeta): string {
 	return getAgentMetaParts(meta).map((part) => `[${part}]`).join(" ");
 }
 
@@ -442,7 +370,7 @@ function renderAgentBlock(
 			? summarizeLastTool(agent, Math.max(18, Math.floor(width * 0.35)))
 			: summarizeTask(agent.task, Math.max(18, Math.floor(width * 0.35)));
 		const base = `${icon} #${agent.id} ${agent.name}`;
-		const meta = formatAgentMetaInline({ tier: agent.tier, model: agent.model });
+		const meta = formatAgentMetaInline(agent);
 		const baseColor = agent.status === "done" ? "success" : "dim";
 		const statusColor = agent.status === "done" ? "success" : sc;
 		const joinLabel = agentJoinLabel(agent);
@@ -529,9 +457,13 @@ export default function baseAgents(pi: ExtensionAPI) {
 		runSeqs: Record<number, number>;
 		mode: "any" | "all";
 		resolve: (result: { completedIds: number[]; staleIds: number[] }) => void;
+		warn: () => void;
 	}>();
 	let activeCtx: ExtensionContext | undefined;
-	let modelTiers: ModelTiers | null = null;
+	pi.registerCommand("routes-reset", {
+		description: "Allow another attempt after checking provider access",
+		handler: async (_args, ctx) => { resetRoutes(ctx); ctx.ui.notify("Access blocks cleared", "info"); },
+	});
 
 	function runKey(id: number, runSeq: number): string {
 		return `${id}:${runSeq}`;
@@ -544,11 +476,26 @@ export default function baseAgents(pi: ExtensionAPI) {
 		}
 	}
 
-	function waitTimeoutResult(ids: number[], runSeqs: Record<number, number>) {
-		const runningIds = ids.filter((id) => agents.get(id)?.status === "running");
+	function runSignals(s: SubAgentState) {
+		const now = Date.now();
+		const age = (time: number) => `${Math.max(0, Math.floor((now - time) / 1000))}s ago`;
+		const p = s.progress;
+		return [
+			`run ${s.runSeq}`, s.killed && 'stop pending', `activity ${age(s.lastActivityAt)}`,
+			p?.lastToolOkAt != null ? `tool OK ${age(p.lastToolOkAt)}` : 'no successful tool yet',
+			p?.lastWriteAt != null && `write tool OK ${age(p.lastWriteAt)}`,
+			p?.lastProviderErrorAt != null && `model errors: ${p.providerErrors}, last ${age(p.lastProviderErrorAt)}`,
+			p?.checkpointAt != null && `partial ${age(p.checkpointAt)}: ${s.checkpoint?.slice(0, 180)}`,
+		].filter(Boolean).join(' · ');
+	}
+
+	function waitTimeoutResult(ids: number[], runSeqs: Record<number, number>, warning = false) {
+		const runningIds = ids.filter((id) => agents.get(id)?.status === "running" && agents.get(id)?.runSeq === runSeqs[id]);
+		const summary = runningIds.map(id => `#${id}: ${runSignals(agents.get(id)!)}`).join('\n');
+		const reason = warning ? 'Repeated model errors; wait paused' : 'Wait timed out';
 		return {
-			content: [{ type: "text" as const, text: `Wait timed out; no agents were stopped. Still running: ${runningIds.map((id) => `#${id}`).join(", ") || "none"}. Use agent_list or wait again; do not duplicate their work.` }],
-			details: { status: "timeout", timedOut: true, runningIds, runSeqs },
+			content: [{ type: "text" as const, text: `${reason}; no agents were stopped by waiting. Check dependencies and effects before waiting again or cancelling.\n${summary}` }],
+			details: { status: warning ? "warning" : "timeout", timedOut: !warning, runningIds, runSeqs },
 		};
 	}
 
@@ -585,6 +532,9 @@ export default function baseAgents(pi: ExtensionAPI) {
 			? `Recovery after interrupted run: inspect current files and tool effects first. Do not blindly rerun mutations, tests, or commands. Treat partial output as unverified.\n\n${prompt}`
 			: prompt;
 		state.lastAssistantText = "";
+		state.checkpoint = undefined;
+		state.progress = undefined;
+		state.warnedAboutErrors = false;
 		state.lastErrorMessage = "";
 		state.currentStreamText = "";
 		state.toolCount = 0;
@@ -662,7 +612,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 		mode: "any" | "all",
 		signal?: AbortSignal,
 		timeoutMs = AGENT_JOIN_TIMEOUT_MS,
-	): Promise<{ status: "done" | "timeout" | "cancelled"; completedIds: number[]; staleIds: number[]; runSeqs: Record<number, number> }> {
+	): Promise<{ status: "done" | "timeout" | "warning" | "cancelled"; completedIds: number[]; staleIds: number[]; runSeqs: Record<number, number> }> {
 		const runSeqs = Object.fromEntries(targetIds.map((id) => [id, agents.get(id)?.runSeq ?? 0]));
 		const isFinished = (id: number) => {
 			const state = agents.get(id);
@@ -678,7 +628,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 		return await new Promise((resolve) => {
 			let timeoutId: ReturnType<typeof setTimeout>;
 			let settled = false;
-			const finish = (result: { status: "done" | "timeout" | "cancelled"; completedIds: number[]; staleIds: number[] }) => {
+			const finish = (result: { status: "done" | "timeout" | "warning" | "cancelled"; completedIds: number[]; staleIds: number[] }) => {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timeoutId);
@@ -686,18 +636,13 @@ export default function baseAgents(pi: ExtensionAPI) {
 				completionWaiters.delete(waiter);
 				resolve({ ...result, runSeqs });
 			};
-			let waiter: {
-				ids: Set<number>;
-				runSeqs: Record<number, number>;
-				mode: "any" | "all";
-				resolve: (result: { completedIds: number[]; staleIds: number[] }) => void;
-			};
 			const onAbort = () => finish({ status: "cancelled", completedIds: [], staleIds: [] });
-			waiter = {
+			const waiter = {
+				warn: () => finish({ status: 'warning', completedIds: [], staleIds: [] }),
 				ids: new Set(targetIds),
 				runSeqs,
 				mode,
-				resolve: ({ completedIds, staleIds }) => finish({ status: "done", completedIds, staleIds }),
+				resolve: (result: { completedIds: number[]; staleIds: number[] }) => finish({ status: "done", ...result }),
 			};
 			if (signal?.aborted) {
 				resolve({ status: "cancelled", completedIds: [], staleIds: [], runSeqs });
@@ -706,7 +651,18 @@ export default function baseAgents(pi: ExtensionAPI) {
 			completionWaiters.add(waiter);
 			timeoutId = setTimeout(() => finish({ status: "timeout", completedIds: [], staleIds: [] }), timeoutMs);
 			signal?.addEventListener("abort", onAbort, { once: true });
+			for (const id of targetIds) warnWaitingParent(agents.get(id)!);
 		});
+	}
+
+	// A second error without recovery is a decision point, never a deadline or automatic kill.
+	function warnWaitingParent(state: SubAgentState) {
+		if (state.status !== 'running' || state.killed || state.warnedAboutErrors || !state.lastErrorMessage || !state.progress?.repeatedError) return;
+		for (const waiter of completionWaiters) {
+			if (!waiter.ids.has(state.id) || waiter.runSeqs[state.id] !== state.runSeq) continue;
+			state.warnedAboutErrors = true;
+			waiter.warn();
+		}
 	}
 
 	function finalizeJoinSuccess(
@@ -783,7 +739,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 	): { content: Array<{ type: "text"; text: string }>; details?: Record<string, unknown>; isError?: boolean } {
 		const completion = readCompletionEnvelope(state.sessionFile, state.runSeq);
 		if (state.timedOut || state.killed || completion?.outcome === "interrupted") {
-			const partialText = completion?.partialText || state.currentStreamText || state.lastAssistantText;
+			const partialText = completion?.partialText || state.checkpoint || state.currentStreamText || state.lastAssistantText;
 			const shouldPersist = params.artifact || partialText.length > MAX_FULL_OUTPUT;
 			const artifactPath = shouldPersist ? persistAgentArtifact(ctx.cwd || process.cwd(), state.id, partialText) : undefined;
 			const formatted = formatAgentOutputDetailed(partialText, params.format);
@@ -931,6 +887,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 			if (state.status !== "running") continue;
 			state.killed = true;
 			state.interruptionReason ??= "parent_shutdown";
+			state.stats?.finish(state.timedOut ? "timeout" : state.interruptionReason === "parent_shutdown" ? "interrupted" : "cancelled", Date.now() - state.startTime, undefined, state.interruptionReason);
 			state.elapsed = Math.max(0, Date.now() - state.startTime);
 			state.status = "error";
 			state.proc = undefined;
@@ -951,6 +908,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 		if (!proc || state.status !== "running") return false;
 		state.killed = true;
 		state.interruptionReason ??= "user_kill";
+		state.stats?.finish("cancelled", Date.now() - state.startTime, undefined, state.interruptionReason);
 		state.elapsed = Math.max(0, Date.now() - state.startTime);
 		state.status = "error";
 		state.proc = undefined;
@@ -968,6 +926,16 @@ export default function baseAgents(pi: ExtensionAPI) {
 		toolList = canonicalizeToolList(toolList);
 		state.tools = toolList.join(",");
 		const currentRunSeq = state.runSeq;
+		const runCtx = activeCtx!;
+		const stats = state.stats = createRunStats(runCtx.cwd, { jobId: state.jobId, runSeq: currentRunSeq, kind: "agent", model: state.model, effort: state.thinkingLevel, tier: state.tier, source: state.source });
+		const consume = (line: string) => {
+			try {
+				const event = JSON.parse(line);
+				stats.observe(event);
+				parseAgentEvent(event, state);
+				if (event.type === 'message_end' && state.lastErrorMessage) warnWaitingParent(state);
+			} catch { /* malformed child output is not a result */ }
+		};
 		const key = runKey(state.id, currentRunSeq);
 		const isCurrentRun = () => agents.get(state.id) === state && state.runSeq === currentRunSeq && state.status === "running";
 		const notifyCompletion = () => {
@@ -996,6 +964,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 			state.elapsed = Math.max(0, Date.now() - state.startTime);
 			state.lastActivityAt = Date.now();
 			state.lastErrorMessage = message;
+			stats.finish("error", state.elapsed, undefined, "spawn_error");
 			state.stderrLines.push(message);
 			state.completionFile = persistCompletionEnvelope(state, null);
 			state.proc = undefined;
@@ -1081,7 +1050,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 			for (const line of lines) {
 				if (!line.trim()) continue;
 				state.lastActivityAt = Date.now();
-				try { parseAgentEvent(JSON.parse(line), state); } catch { /* skip malformed JSON lines */ }
+				consume(line);
 			}
 		});
 
@@ -1107,9 +1076,11 @@ export default function baseAgents(pi: ExtensionAPI) {
 			clearRunTimeout();
 			for (const line of buf.split("\n").filter((l) => l.trim())) {
 				state.lastActivityAt = Date.now();
-				try { parseAgentEvent(JSON.parse(line), state); } catch {}
+				consume(line);
 			}
-			state.status = (!state.killed && code === 0) ? "done" : "error";
+			const denied = accessFailure(state.lastErrorMessage || (code ? state.stderrLines.join("\n") : ""));
+			if (denied && !state.killed) blockRoute(runCtx, state.model);
+			state.status = (!state.killed && code === 0 && !state.lastErrorMessage) ? "done" : "error";
 			if (process.platform === "win32") {
 				try { proc.stdout?.destroy(); } catch {}
 				try { proc.stderr?.destroy(); } catch {}
@@ -1118,6 +1089,9 @@ export default function baseAgents(pi: ExtensionAPI) {
 			state.elapsed = Math.max(0, finishedAt - state.startTime);
 			state.proc = undefined;
 			state.completionFile = persistCompletionEnvelope(state, code ?? null);
+			const outcome = state.timedOut ? "timeout" : state.killed ? "cancelled" : state.status === "error" ? "error"
+				: readCompletionEnvelope(state.sessionFile, state.runSeq)?.finalText || state.lastAssistantText ? "success" : "tool-only";
+			stats.finish(outcome, state.elapsed, undefined, state.interruptionReason ?? (denied ? "access_denied" : outcome));
 			updateAllWidgets();
 			settleCompletionWaiters();
 			onComplete?.();
@@ -1137,18 +1111,21 @@ export default function baseAgents(pi: ExtensionAPI) {
 	 * Run agent and wait for completion. Resolves when the sub-agent process exits.
 	 * Used by the sub-agent chat overlay for synchronous continuation.
 	 */
-	function runAgentAndWait(state: SubAgentState, prompt: string, ctx: ExtensionContext): Promise<void> {
+	async function approveResume(state: SubAgentState, ctx: ExtensionContext) {
+		const seq = state.runSeq;
+		const route = await planRoute(ctx, {}, state.tools.split(","), state);
+		if (route instanceof ToolContractError) { ctx.ui.notify(route.message, "error"); return false; }
+		return agents.get(state.id) === state && state.runSeq === seq && state.status !== "running" && !state.proc;
+	}
+
+	async function runAgentAndWait(state: SubAgentState, prompt: string, ctx: ExtensionContext): Promise<void> {
+		if (!await approveResume(state, ctx)) return;
 		return new Promise((resolve) => {
 			beginAgentRun(state, prompt);
 			agents.set(state.id, state);
 			updateAllWidgets();
 
-			const toolList = state.tools
-				? state.tools.split(",").map((t) => t.trim()).filter(Boolean)
-				: resolveTagsToTools("Bash");
-			const model = state.model ?? currentModelString(ctx.model);
-			state.model = model;
-			runAgent(state, toolList, model, () => resolve());
+			runAgent(state, state.tools.split(","), state.model, () => resolve());
 		});
 	}
 
@@ -1157,7 +1134,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 	if (isAllowed("agent_wait_any")) pi.registerTool({
 		name: "agent_wait_any",
 		label: "Wait for Any Agent",
-		description: "Wait until ANY of the specified agents finish. Returns immediately if one is already done. Set join=true to return the completed result directly.",
+		description: "Wait for ANY completion. join=true returns the result. Repeated model errors may return a nonterminal warning.",
 		parameters: AgentWaitParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const targetIds = resolveWaitTargetIds(params.ids);
@@ -1175,7 +1152,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 			if (waitResult.status === "cancelled") {
 				return { content: [{ type: "text", text: "Wait cancelled by user; agents were not stopped." }], isError: true };
 			}
-			if (waitResult.status === "timeout") return waitTimeoutResult(targetIds, waitResult.runSeqs);
+			if (waitResult.status === "timeout" || waitResult.status === "warning") return waitTimeoutResult(targetIds, waitResult.runSeqs, waitResult.status === "warning");
 			const staleIds = targetIds.filter((id) => agents.get(id)?.runSeq !== waitResult.runSeqs[id]);
 			if (staleIds.length) return staleWaitResult(staleIds);
 			if (params.join) {
@@ -1203,7 +1180,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 	if (isAllowed("agent_wait_all")) pi.registerTool({
 		name: "agent_wait_all",
 		label: "Wait for All Agents",
-		description: "Wait until ALL specified agents finish. Set join=true to return joined results in one step.",
+		description: "Wait for ALL completions. join=true returns results. Repeated model errors may return a nonterminal warning.",
 		parameters: AgentWaitParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const targetIds = resolveWaitTargetIds(params.ids);
@@ -1221,7 +1198,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 			if (waitResult.status === "cancelled") {
 				return { content: [{ type: "text", text: "Wait cancelled by user; agents were not stopped." }], isError: true };
 			}
-			if (waitResult.status === "timeout") return waitTimeoutResult(targetIds, waitResult.runSeqs);
+			if (waitResult.status === "timeout" || waitResult.status === "warning") return waitTimeoutResult(targetIds, waitResult.runSeqs, waitResult.status === "warning");
 			const staleIds = targetIds.filter((id) => agents.get(id)?.runSeq !== waitResult.runSeqs[id]);
 			if (staleIds.length) return staleWaitResult(staleIds);
 			if (params.join) {
@@ -1249,7 +1226,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 	if (isAllowed("agent_spawn")) pi.registerTool({
 		name: "agent_spawn",
 		label: "Spawn Agent",
-		description: "PRIMARY delegation tool. Spawn a background sub-agent for one bounded deliverable; returns ID immediately. Persistent session supports follow-up. No execution deadline unless runtimeBudgetMs > 0. Tier selects model/thinking; omitted inherits parent model with thinking off. Read, glob, grep, find, ls always included. Prefer over disposable task for non-trivial work.",
+		description: "Start one bounded, resumable task. Returns ID and route. Fresh context, read-only by default. Use task for disposable work.",
 		parameters: AgentSpawnParams,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			activeCtx = ctx;
@@ -1264,10 +1241,12 @@ export default function baseAgents(pi: ExtensionAPI) {
 				};
 			}
 			const cwd = ctx.cwd || process.cwd();
-			const id = nextAgentId();
 			const toolList = resolveToolsParam(params.tags);
-			const parentModel = currentModelString(ctx.model);
-			const { model, thinkingLevel, tier: resolvedTier } = resolveModelSelection({ model: params.model, tier: params.tier, tiers: modelTiers, fallback: parentModel });
+			const route = await planRoute(ctx, params, toolList);
+			if (route instanceof ToolContractError) return route.toToolResult();
+			if (_signal?.aborted) return invalidArgument("Cancelled before launch.", "Do not retry automatically.").toToolResult();
+			const id = nextAgentId();
+			const { model, thinkingLevel, tier: resolvedTier } = route;
 			const phase = normalizePhase(params.phase);
 			let spawnMode = normalizeSpawnMode(params.mode);
 			const forkContextMode = normalizeForkContextMode(params.context);
@@ -1302,6 +1281,8 @@ export default function baseAgents(pi: ExtensionAPI) {
 				elapsed: 0,
 				startTime: Date.now(),
 				sessionFile: makeSessionFile(id, cwd),
+				jobId: randomUUID(),
+				source: route.source,
 				killed: false,
 				timedOut: false,
 				runtimeBudgetMs: params.runtimeBudgetMs ?? 0,
@@ -1324,7 +1305,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 			runAgent(state, toolList, model);
 			updateAllWidgets();
 
-			const metaParts = formatAgentMetaBracketed({ tier: resolvedTier, model, tags: params.tags, phase, spawnMode, forkContextMode });
+			const metaParts = formatAgentMetaBracketed(state);
 			const allWarnings = [...delegation.warnings, ...phaseWarnings];
 			const warningSuffix = allWarnings.length > 0
 				? `\nWarnings:\n- ${allWarnings.join("\n- ")}`
@@ -1336,10 +1317,37 @@ export default function baseAgents(pi: ExtensionAPI) {
 		},
 	});
 
+	if (isAllowed("agent_cancel")) pi.registerTool({
+		name: "agent_cancel", label: "Cancel Agent",
+		description: "Stop an unneeded run, keeping its partial result. Inspect side effects before resuming. A pending stop is not proof of exit.",
+		parameters: Type.Object({ id: Type.Integer({ minimum: 1 }), runSeq: Type.Optional(Type.Integer({ minimum: 1 })) }),
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const state = agents.get(params.id);
+			if (!state) return notFound("Unknown agent", "Check agent_list.").toToolResult();
+			const seq = state.runSeq;
+			if (params.runSeq !== undefined && params.runSeq !== seq) return staleWaitResult([state.id]);
+			if (state.status !== "running") return { content: [{type: "text", text: `Agent #${state.id} already stopped.`}], details: { runSeq: seq, status: state.status } };
+			if (!state.killed && state.proc) {
+				state.killed = true;
+				state.interruptionReason = "agent_cancel";
+				const timer = runtimeTimers.get(state.id);
+				if (timer) clearTimeout(timer);
+				runtimeTimers.delete(state.id);
+				killProcess(state.proc);
+				scheduleForceKill(state.proc);
+			}
+			const wait = await waitForAgents([state.id], "all", signal, 5000);
+			if (state.runSeq !== seq || agents.get(state.id) !== state) return staleWaitResult([state.id]);
+			if (wait.status !== "done" || state.proc) return waitTimeoutResult([state.id], wait.runSeqs);
+			const result = finalizeJoinResult(state, {}, ctx);
+			return { ...result, isError: false, details: { ...result.details, stopped: true } };
+		},
+	});
+
 	if (isAllowed("agent_join")) pi.registerTool({
 		name: "agent_join",
 		label: "Join Agent",
-		description: "Wait for sub-agent output, up to timeoutMs (default 20 min). Timeout returns still-running status without stopping the agent; wait again later. Retrieve every relevant delegated result. Optional artifact saves full output.",
+		description: "Wait for one result. Timeout or repeated model errors may return live signals without stopping the agent. Optional artifact saves full output.",
 		parameters: AgentJoinParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const state = agents.get(params.id);
@@ -1364,7 +1372,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 					};
 				}
 				if (state.runSeq !== expectedRunSeq || agents.get(state.id) !== state) return staleWaitResult([state.id]);
-				if (waitResult.status === "timeout") return waitTimeoutResult([state.id], waitResult.runSeqs);
+				if (waitResult.status === "timeout" || waitResult.status === "warning") return waitTimeoutResult([state.id], waitResult.runSeqs, waitResult.status === "warning");
 				return finalizeJoinResult(state, { format: params.format, artifact: params.artifact }, ctx);
 			} finally {
 				joinWaiters.delete(key);
@@ -1455,7 +1463,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 	if (isAllowed("agent_continue")) pi.registerTool({
 		name: "agent_continue",
 		label: "Continue Agent",
-		description: "Continue a stopped sub-agent with new instructions and saved history; returns immediately. After interruption inspect changes/tool effects before resuming. runtimeBudgetMs inherits the previous budget; 0 clears it. Required: id, prompt. Optional tags, tier, model, notify, format, phase. Read, glob, grep, find, ls always included.",
+		description: "Continue a stopped sub-agent with new instructions and saved history; returns immediately. After interruption inspect changes/tool effects before resuming. runtimeBudgetMs inherits the previous budget; 0 clears it. Required: id, prompt. Omit route and effort to keep both. Optional tags, tier, effort, model, notify, format, phase. Read, glob, grep, find, ls always included.",
 		parameters: AgentContinueParams,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			activeCtx = ctx;
@@ -1492,34 +1500,28 @@ export default function baseAgents(pi: ExtensionAPI) {
 				};
 			}
 
+			const toolList = params.tags !== undefined ? resolveToolsParam(params.tags) : state.tools.split(",");
+			const seq = state.runSeq;
+			const route = await planRoute(ctx, params, toolList, state);
+			if (route instanceof ToolContractError) return route.toToolResult();
+			if (_signal?.aborted || state.runSeq !== seq || agents.get(state.id) !== state) return staleWaitResult([state.id]);
 			beginAgentRun(state, params.prompt, params.notify, params.runtimeBudgetMs);
 			const requestedPhase = normalizePhase(params.phase);
 			const phaseValidation = validatePhaseTransition(state.phase, requestedPhase);
 			state.phase = requestedPhase ?? state.phase;
 
-			const toolList = params.tags
-				? resolveToolsParam(params.tags)
-				: state.tools.split(",").map((t) => t.trim()).filter(Boolean);
 			state.tools = toolList.join(",");
 			state.tags = params.tags ?? state.tags;
 
-			// Keep the selected pair unless the caller explicitly changes model or tier.
-			const parentModel = currentModelString(ctx.model);
-			if (params.model || params.tier) {
-				const selection = resolveModelSelection({ model: params.model, tier: params.tier, tiers: modelTiers, fallback: state.model ?? parentModel });
-				state.model = selection.model;
-				state.thinkingLevel = selection.thinkingLevel;
-				state.tier = selection.tier;
-			}
-			const model = state.model ?? parentModel;
-			state.model = model;
+			Object.assign(state, route);
+			const model = route.model;
 
 			agents.set(params.id, state);
 			updateAllWidgets();
 
 			runAgent(state, toolList, model);
 
-			const metaParts = formatAgentMetaBracketed({ tier: state.tier, model, tags: state.tags, phase: state.phase, spawnMode: state.spawnMode, forkContextMode: state.forkContextMode });
+			const metaParts = formatAgentMetaBracketed(state);
 			const allWarnings = [...delegation.warnings, ...phaseValidation.warnings];
 			const warningSuffix = allWarnings.length > 0
 				? `\nWarnings:\n- ${allWarnings.join("\n- ")}`
@@ -1533,7 +1535,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 	if (isAllowed("agent_list")) pi.registerTool({
 		name: "agent_list",
 		label: "List Agents",
-		description: "List all background agents.",
+		description: "List agents and live run signals: activity, successful tools, model errors, partial checkpoints. No file scan.",
 		parameters: AgentListParams,
 		async execute() {
 			if (agents.size === 0) {
@@ -1544,7 +1546,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 				const suffix = s.timedOut ? " [runtime budget exceeded]" : s.killed ? " [killed]" : "";
 				const joinSuffix = s.status === "done" ? (s.resultJoined ? " [joined]" : " [awaiting join]") : "";
 				const meta = formatAgentMetaInline(s);
-				return `#${s.id} [${s.name}] ${s.status.toUpperCase()}${suffix}${joinSuffix} — ${elapsed} · ${s.turnCount} turns · ${s.toolCount} tools${meta ? ` · ${meta}` : ""}`;
+				return `#${s.id} [${s.name}] ${s.status.toUpperCase()}${suffix}${joinSuffix} — ${elapsed} · ${s.turnCount} turns · ${s.toolCount} tools${meta ? ` · ${meta}` : ""}${s.status === 'running' ? ` · ${runSignals(s)}` : ''}`;
 			});
 			return { content: [{ type: "text", text: `Agents:\n${lines.join("\n")}` }] };
 		},
@@ -1789,18 +1791,10 @@ export default function baseAgents(pi: ExtensionAPI) {
 				return;
 			}
 
+			if (!await approveResume(state, ctx)) return;
 			beginAgentRun(state, prompt);
-
-			const toolList = state.tools
-				? state.tools.split(",").map((t) => t.trim()).filter(Boolean)
-				: resolveTagsToTools("Bash");
-			state.tools = toolList.join(",");
-
 			updateAllWidgets();
-
-			const model = state.model ?? currentModelString(ctx.model);
-			state.model = model;
-			runAgent(state, toolList, model);
+			runAgent(state, state.tools.split(","), state.model);
 
 			ctx.ui.notify(`Agent #${id} [${state.name}] continuing (Turn ${state.turnCount})…`, "info");
 		},
@@ -1848,7 +1842,7 @@ export default function baseAgents(pi: ExtensionAPI) {
 		for (const timer of pendingNotifications.values()) clearTimeout(timer);
 		pendingNotifications.clear();
 		activeCtx = ctx;
-		modelTiers = loadModelTiers(ctx.cwd);
+		resetRoutes(ctx);
 		// Retain interrupted diagnostics and release old run deadlines before replacing state.
 		killAllAgents();
 		for (const timer of runtimeTimers.values()) clearTimeout(timer);

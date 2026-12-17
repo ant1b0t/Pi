@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import * as actualRunner from "../extensions/base/agent-runner.ts?lifecycle-test-original";
-import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
@@ -257,6 +257,134 @@ describe("base-agents model effort", () => {
 		expect(spawnOptions[1].thinkingLevel).toBe("low");
 		await fixture.spawn({ model: "fake/shared" });
 		expect(spawnOptions[2].thinkingLevel).toBe("xhigh");
+	});
+});
+
+describe("pilot routes and lifecycle", () => {
+	const failure = { type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'private-provider-error', content: [] } };
+	for (const tool of ['agent_join', 'agent_wait_any', 'agent_wait_all']) {
+		it(`${tool} surfaces consecutive model errors once without killing or joining the child`, async () => {
+			await fixture.spawn();
+			const params = tool === 'agent_join' ? {id: 1} : {ids: [1], join: true};
+			children[0].writeEvent(failure);
+			const wait = fixture.call(tool, {...params, timeoutMs: 456});
+			children[0].writeEvent(failure);
+			const result = await wait;
+			expect(result.details).toMatchObject({status: 'warning', timedOut: false, runningIds: [1]});
+			expect(result.content[0].text).toContain('model errors: 2');
+			expect(result.content[0].text).not.toContain('private-provider-error');
+			expect(children[0].kills).toEqual([]);
+			const resumed = fixture.call(tool, params);
+			children[0].writeEvent({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'recovered'}]}});
+			children[0].close();
+			expect((await resumed).content[0].text).toContain('recovered');
+		});
+	}
+
+	it('shows bounded evidence on wait timeout; a continuation starts clean', async () => {
+		await fixture.spawn();
+		const child = children[0];
+		child.writeEvent(failure);
+		child.writeEvent({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'CHECKPOINT: found cause'}]}});
+		child.writeEvent(failure);
+		child.writeEvent({type:'tool_execution_end',toolName:'write',isError:true});
+		expect((await fixture.call('agent_list',{})).content[0].text).not.toContain('write tool OK');
+		child.writeEvent({type:'tool_execution_end',toolName:'edit',isError:false});
+		const wait = fixture.call('agent_join',{id:1,timeoutMs:123});
+		fixture.fireTimeout(123);
+		const result = await wait;
+		expect(result.details.status).toBe('timeout');
+		expect(result.content[0].text).toContain('write tool OK');
+		expect(result.content[0].text).toContain('found cause');
+		child.close(1);
+		await fixture.call('agent_continue',{id:1,prompt:'Inspect effects and finish'});
+		const listed = (await fixture.call('agent_list',{})).content[0].text;
+		expect(listed).toContain('run 2');
+		expect(listed).not.toMatch(/found cause|write tool OK|model errors/);
+	});
+
+	it('does not turn a checkpoint into a successful final answer on clean exit', async () => {
+		await fixture.spawn();
+		const message = {role:'assistant',content:[{type:'text',text:'CHECKPOINT: still testing'},{type:'toolCall',name:'read'}]};
+		children[0].writeEvent({type:'message_end',message});
+		children[0].writeEvent({type:'agent_end',messages:[message]});
+		children[0].close();
+		const joined = await fixture.call('agent_join',{id:1});
+		expect(joined.content[0].text).toContain('no final text');
+		expect(joined.content[0].text).not.toContain('still testing');
+	});
+
+	it("cancel waits for close, keeps an explicit checkpoint and never cancels a stale attempt", async () => {
+		await fixture.spawn();
+		children[0].writeEvent({type:"message_end", message:{role:"assistant",content:[{type:"text",text:"CHECKPOINT: found issue in foo:8; test pending"},{type:"toolCall",name:"read"}]}});
+		children[0].writeEvent({type:"message_update",assistantMessageEvent:{type:"text_delta",delta:"unfinished"}});
+		const stop = fixture.call("agent_cancel",{id:1,runSeq:1});
+		expect(children[0].kills).toEqual(["SIGTERM"]);
+		expect((await fixture.call("agent_continue",{id:1,prompt:"Resume after checking"})).isError).toBe(true);
+		children[0].close(null);
+		const result=await stop;
+		expect(result.details.stopped).toBe(true);
+		expect(result.content[0].text).toContain("issue in foo:8");
+		expect(result.content[0].text).toContain("not a final result");
+		await fixture.call("agent_continue",{id:1,prompt:"Resume after checking"});
+		expect((await fixture.call("agent_cancel",{id:1,runSeq:1})).isError).toBe(true);
+		expect(children[1].kills).toEqual([]);
+		emitAnswer(children[1],"verified");children[1].close();
+		const dir=path.join(fixture.cwd,".pi","agent-sessions","stats");
+		const stats=readdirSync(dir).sort().map(f=>JSON.parse(readFileSync(path.join(dir,f),"utf8")));
+		expect(stats.map(s=>s.status)).toEqual(["cancelled","success"]);
+		expect(stats[0].reason).toBe('agent_cancel');
+		expect(result.details.interruptionReason).toBe('agent_cancel');
+		expect(stats[1].jobId).toBe(stats[0].jobId);
+		expect(JSON.stringify(stats)).not.toContain("foo:8");
+	});
+
+	it("keeps compact metrics after success cleanup and blocks repeat 402 until manual reset", async () => {
+		await fixture.spawn();
+		children[0].writeEvent({type:"message_end",message:{role:"assistant",stopReason:"error",errorMessage:"402 SUBSCRIPTION_REQUIRED",content:[]}});
+		children[0].close(0);
+		expect((await fixture.call("agent_join",{id:1})).isError).toBe(true);
+		expect((await fixture.spawn()).isError).toBe(true);
+		expect(children).toHaveLength(1);
+		await fixture.commands.get("routes-reset").handler("",fixture.ctx);
+		await fixture.spawn();
+		emitAnswer(children[1],"private outcome");children[1].close();
+		await fixture.shutdown();
+		expect(existsSync(spawnOptions[1].sessionFile)).toBe(false);
+		const dir=path.join(fixture.cwd,".pi","agent-sessions","stats");
+		const stats=readdirSync(dir).map(f=>JSON.parse(readFileSync(path.join(dir,f),"utf8")));
+		expect(stats.map(s=>s.status).sort()).toEqual(["error","success"]);
+		expect(stats.find(s=>s.status==="error").reason).toBe("access_denied");
+		expect(JSON.stringify(stats)).not.toContain("private outcome");
+	});
+
+	it("effort-only continuation retains route and never silently falls back", async () => {
+		await loadTierFixture({ high: "fake/big", medium: "fake/shared", low: "fake/small" });
+		const start = await fixture.spawn({ tier: "medium", effort: "max" });
+		expect(start.content[0].text).toContain("fake/shared");
+		expect(start.content[0].text).toContain("[max]");
+		expect(spawnOptions[0].thinkingLevel).toBe("max");
+		children[0].close();
+		await fixture.call("agent_continue", { id: 1, prompt: "Check the next boundary", effort: "low" });
+		expect(spawnOptions[1]).toMatchObject({ model: "fake/shared", thinkingLevel: "low" });
+		children[1].close();
+		expect((await fixture.call("agent_continue", { id: 1, prompt: "Try again now", effort: "bogus" })).isError).toBe(true);
+		expect(children).toHaveLength(2);
+	});
+
+	it("advisor cannot be launched or continued without an affirmative confirmation", async () => {
+		await loadTierFixture({ high: "fake/big", medium: "fake/shared", low: "fake/small", advisor: { model: "fake/consult", effort: "xhigh" } });
+		let approved = false;
+		Object.assign(fixture.ctx.ui, { confirm: async () => approved });
+		expect((await fixture.spawn({ model: "advisor" })).isError).toBe(true);
+		approved = true;
+		await fixture.spawn({ model: "advisor" });
+		expect(spawnOptions[0]).toMatchObject({model: "fake/consult", thinkingLevel: "xhigh"});
+		children[0].close();
+		expect((await fixture.call("agent_continue", {id: 1, prompt: "Review the changes", tags: "Bash"})).isError).toBe(true);
+		approved = false;
+		await fixture.commands.get("acont").handler("1 Review the changes", fixture.ctx);
+		expect(children).toHaveLength(1);
 	});
 });
 

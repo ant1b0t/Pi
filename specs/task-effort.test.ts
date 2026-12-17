@@ -61,6 +61,18 @@ it("task fan-out sends each round-robin model with its own effort", async () => 
 	expect(pairs).toContainEqual(["fake/two", "minimal"]);
 });
 
+it("task uses explicit effort, read-only defaults and no extra resources", async () => {
+	const [args] = await run({description: "Analyze the sample", tier: "medium", effort: "max"});
+	expect(args[args.indexOf("--thinking") + 1]).toBe("max");
+	expect(args[args.indexOf("--tools") + 1]).toBe("read,grep,find,ls");
+	expect(args).toContain("--no-skills");
+	expect(args).toContain("--no-mcp");
+	for (const options of [{tools: "*"}, {tier: "bad"}, {effort: "weird"}]) {
+		const failure = await task.execute("test", {description: "Analyze the sample",...options}, undefined, undefined, { cwd, model: {provider:"fake",id:"parent"} });
+		expect(failure.isError).toBe(true);
+	}
+});
+
 it("task inherits parent model with thinking off, not the parent's configured tier effort", async () => {
 	const [args] = await run({ description: "Inherit parent model" });
 	expect(args[args.indexOf("--model") + 1]).toBe("fake/parent");

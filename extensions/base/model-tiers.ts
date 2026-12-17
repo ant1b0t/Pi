@@ -52,6 +52,8 @@ export interface ModelTiers {
 	high: ModelTierValue;
 	medium: ModelTierValue;
 	low: ModelTierValue;
+	advisor?: ModelTierEntry;
+	additionalModels?: string[];
 }
 
 /** Result of one atomic tier/model/effort resolution. */
@@ -63,7 +65,7 @@ export interface ModelSelection {
 
 // ── Validation ─────────────────────────────────────────────────────────
 
-const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /** A non-empty model string or an entry object with a valid optional effort. */
 function isValidEntry(value: unknown): value is string | ModelTierEntry {
@@ -76,13 +78,13 @@ function isValidEntry(value: unknown): value is string | ModelTierEntry {
 }
 
 /** A tier is one valid entry or a non-empty array of valid entries. */
-function isValidTier(value: unknown): value is ModelTierValue {
+export function isValidTier(value: unknown): value is ModelTierValue {
 	if (Array.isArray(value)) return value.length > 0 && value.every(isValidEntry);
 	return isValidEntry(value);
 }
 
 /** Unwraps a tier value into entries. Strings are legacy single-model entries. */
-function tierEntries(value: ModelTierValue): ModelTierEntry[] {
+export function tierEntries(value: ModelTierValue): ModelTierEntry[] {
 	const items = Array.isArray(value) ? value : [value];
 	return items.map((item) => (typeof item === "string" ? { model: item } : item));
 }
@@ -164,15 +166,16 @@ export function resolveModelSelection(options: {
 	tier?: ModelTier;
 	tiers: ModelTiers | null;
 	fallback?: string;
+	effort?: ThinkingLevel;
 }): ModelSelection {
-	const { model, tier, tiers, fallback } = options;
+	const { model, tier, tiers, fallback, effort } = options;
 
 	if (model) {
 		const matchedTier = tier ?? reverseLookupTier(model, tiers);
 		const entry = findTierEntry(matchedTier, model, tiers);
 		const selection: ModelSelection = {
 			model,
-			thinkingLevel: entry?.effort ?? resolveThinkingLevel(matchedTier),
+			thinkingLevel: effort ?? entry?.effort ?? resolveThinkingLevel(matchedTier),
 		};
 		if (matchedTier) selection.tier = matchedTier;
 		return selection;
@@ -182,12 +185,12 @@ export function resolveModelSelection(options: {
 		const entry = selectTierEntry(tier, tiers);
 		return {
 			model: entry?.model ?? fallback,
-			thinkingLevel: entry?.effort ?? resolveThinkingLevel(tier),
+			thinkingLevel: effort ?? entry?.effort ?? resolveThinkingLevel(tier),
 			tier,
 		};
 	}
 
-	return { model: fallback, thinkingLevel: "off" };
+	return { model: fallback, thinkingLevel: effort ?? "off" };
 }
 
 /**

@@ -1,3 +1,4 @@
+import { TOOL_GUIDANCE } from "./development-guidance.ts";
 import { applyPatch } from "diff";
 /**
  * BaseTools — Extended tool suite for Pi
@@ -30,15 +31,20 @@ import { Type } from "@sinclair/typebox";
 import { spawn } from "child_process";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, readdirSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
-import { currentModelString, loadModelTiers, resolveModelSelection, type ModelTier } from "./model-tiers.ts";
+import { randomUUID } from "node:crypto";
+import { accessFailure, blockRoute, planRoute, TIER_DESCRIPTION, EFFORT_DESCRIPTION, type Route } from "./delegation-route.ts";
+import { createRunStats } from "./agent-stats.ts";
+import { getBuiltinTools } from "./agent-tags.ts";
+import { THINKING_LEVELS } from "./model-tiers.ts";
 import {
 	invalidArgument,
+	ToolContractError,
 	notFound,
 	temporaryUnavailable,
 	conciseDetails,
 } from "./tool-contract.ts";
 import { join, resolve, isAbsolute, normalize } from "path";
-import { resolvePiCliPath } from "./agent-runner.ts";
+import { resolvePiCliPath, spawnWorker, killProcess, scheduleForceKill } from "./agent-runner.ts";
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -57,78 +63,6 @@ const TASK_BATCH_MAX_PARALLEL = 4;
 const GLOB_TIMEOUT_MS = 30000; // Timeout for glob command
 const SCRIPT_RUN_TIMEOUT_MS = 120000; // Default timeout for script_run
 const SCRIPT_RUN_OUTPUT_MAX_LENGTH = 12000; // Max returned output from script_run
-
-// ── Tool Guidance (injected into system prompt) ─────────────────────────
-
-const TOOL_GUIDANCE_MAP: Record<string, string> = {
-	web_fetch: "web_fetch: URL → Markdown (HTML conversion). Start with format=summary only; escalate to full output only when summary is insufficient.",
-	glob: "glob: pattern → files (ripgrep, respects .gitignore)",
-	task: "task: description → disposable one-shot sub-agent. Also supports tasks[] + max_parallel for bounded parallel fan-out. LIMITED USE ONLY: simple filtering, counting, bulk extraction, or cheap isolated analysis with no follow-up. Do not use for exploration, research, or multi-step delegated work. Prefer agent_spawn when available.",
-	script_run: "script_run: execute a temporary bash/python script for repetitive mechanical work, bulk transforms, filtering, and structured extraction.",
-	apply_patch: "apply_patch: path + unified diff → patched file. Use for complex multi-line semantic edits where 'edit' (exact match) is too brittle. Supports dry_run for validation. Hierarchy: edit (1-5 lines) → apply_patch (complex multi-line) → script_run (mechanical bulk).",
-	ask_user: "ask_user: ask the user directly. Use options(string[]) for fixed choices; omit options for free-form input.",
-	todo: "todo: add/done/list/clear/remove/progress → checklist (3+ steps)\nCLI: /todos",
-};
-
-const TODO_DISCIPLINE = `
-## Todo discipline (IMPORTANT)
-- Use todo for ANY task with 3+ steps. Add ALL steps upfront before starting.
-- Mark exactly ONE task as in_progress at a time (via todo progress ids:[id]).
-- Mark tasks done IMMEDIATELY when finished (todo done ids:[id]), not at the end.
-- Remove tasks that are no longer relevant (todo remove ids:[id]).
-- Never leave tasks in_progress or pending after work is complete — use done or remove.
-- If you change direction mid-task, update the list to reflect the new plan.
-- When a todo requires exploration, research, or multi-file analysis, prefer agent_spawn over task and over doing the work yourself.
-`.trim();
-
-function buildOperationalPolicy(allowed: Set<string> | null): string {
-	const lines = [
-		"## Operational policy",
-		"- **Bundle independent lookups:** If you already know you need several files or search results, call read/grep/glob for all of them in a single response instead of one at a time.",
-	];
-
-	if (!allowed || allowed.has("bash") || allowed.has("script_run")) {
-		lines.push("- **Code for mechanical work:** For repetitive changes (bulk rename, mass replace, log filtering, directory-wide transforms) prefer bash/python or script_run over many individual edit calls. Verify with diff/tests afterwards.");
-	}
-
-	lines.push("- **Sequential for dependent work:** When the next step depends on the result of the previous one, go step by step — do not batch blindly.");
-
-	if (!allowed || allowed.has("task")) {
-		lines.push("- **Bounded fan-out:** Use task(tasks[], max_parallel) for cheap independent checks; use agent_spawn when you need persistent sessions, continuation, or richer orchestration.");
-	}
-
-	if (!allowed || allowed.has("agent_spawn")) {
-		lines.push("- **Delegation-first:** If agent_spawn is available, use it for non-trivial exploration, research, multi-file analysis, and parallelizable work. Keep task for disposable one-shot work.");
-	}
-
-	if (!allowed || allowed.has("edit") || allowed.has("apply_patch")) {
-		lines.push("- **Edit hierarchy:** use edit for 1-5 line point changes → apply_patch for complex multi-line semantic edits → script_run for mechanical bulk transforms. Prefer dry_run=true first for apply_patch on critical files.");
-	}
-
-	lines.push("- **Semantic edits stay manual:** For logic-level or architecture changes, read context first, then use edit/write/apply_patch. Never apply a blind script to code that requires understanding.");
-	return lines.join("\n");
-}
-
-function buildToolGuidance(allowed: Set<string> | null): string {
-	const lines: string[] = ["## Tools"];
-	const activeTools = allowed
-		? Object.keys(TOOL_GUIDANCE_MAP).filter(t => allowed.has(t))
-		: Object.keys(TOOL_GUIDANCE_MAP);
-
-	for (const tool of activeTools) {
-		lines.push(TOOL_GUIDANCE_MAP[tool]);
-	}
-
-	if (!allowed || allowed.has("todo")) {
-		lines.push("");
-		lines.push(TODO_DISCIPLINE);
-	}
-
-	lines.push("");
-	lines.push(buildOperationalPolicy(allowed));
-
-	return lines.join("\n");
-}
 
 // ═══════════════════════════════════════════════════════════════════════
 // TYPES & SCHEMAS
@@ -177,8 +111,9 @@ interface GlobDetails {
 const TaskParams = Type.Object({
 	description: Type.Optional(Type.String({ description: "Task description" })),
 	tasks: Type.Optional(Type.Array(Type.String({ description: "Task description" }), { description: `Independent tasks to run in parallel (max ${TASK_BATCH_MAX_ITEMS})` })),
-	tools: Type.Optional(Type.String({ description: "Tools (default: read,bash,grep,find,ls)" })),
-	tier: Type.Optional(Type.String({ description: 'Optional model tier and thinking level for worker(s): "high" | "medium" | "low"' })),
+	tools: Type.Optional(Type.String({ description: "Comma-separated built-ins, default read,grep,find,ls. Shell requires explicit bash." })),
+	effort: Type.Optional(Type.String({ enum: [...THINKING_LEVELS], description: EFFORT_DESCRIPTION })),
+	tier: Type.Optional(Type.String({ description: TIER_DESCRIPTION })),
 	timeout_ms: Type.Optional(Type.Number({ description: `Per-worker timeout in ms (default: ${TASK_TIMEOUT_MS})` })),
 	max_output_chars: Type.Optional(Type.Number({ description: `Max returned output chars per worker (default: ${TASK_OUTPUT_MAX_LENGTH})` })),
 	max_parallel: Type.Optional(Type.Number({ description: `Parallel workers for tasks[] (default: ${TASK_BATCH_DEFAULT_PARALLEL}, max: ${TASK_BATCH_MAX_PARALLEL})` })),
@@ -186,6 +121,7 @@ const TaskParams = Type.Object({
 });
 
 interface TaskWorkerDetails {
+	route?: Route;
 	index: number;
 	description: string;
 	status: "running" | "done" | "error";
@@ -368,23 +304,18 @@ async function runTaskWorker(options: {
 	tools: string;
 	cwd: string;
 	timeoutMs: number;
-	model?: string;
-	tier?: ModelTier;
+	route: Route;
 	signal?: AbortSignal;
 	onUpdate?: (snapshot: { turnCount: number; toolCalls: { name: string; preview: string }[]; outputPreview: string }) => void;
 }): Promise<{ status: "done" | "error"; exitCode: number; elapsed: number; turnCount: number; toolCalls: { name: string; preview: string }[]; outputPreview: string; text: string; error?: string; }> {
 	const start = Date.now();
 	const piCli = resolvePiCliPath();
-	const { model: resolvedModel, thinkingLevel } = resolveModelSelection({ tier: options.tier, tiers: loadModelTiers(options.cwd), fallback: options.model });
-	const args = [piCli, "--mode", "json", "-p", "--no-session", "--no-extensions", ...(resolvedModel ? ["--model", resolvedModel] : []), "--tools", options.tools, "--thinking", thinkingLevel, options.description];
+	const { model, thinkingLevel, tier, source } = options.route;
+	const stats = createRunStats(options.cwd, { jobId: randomUUID(), runSeq: 1, kind: "task", model, effort: thinkingLevel, tier, source });
+	const args = [piCli, "--mode", "json", "-p", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--model", model, "--tools", options.tools, "--thinking", thinkingLevel, "--", options.description.startsWith("@") ? `Task: ${options.description}` : options.description];
 
 	return await new Promise((resolve) => {
-		const proc = spawn(process.execPath, args, {
-			cwd: options.cwd,
-			stdio: ["ignore", "pipe", "pipe"],
-			env: { ...process.env, PI_CLI_PATH: piCli },
-			shell: false,
-		});
+		const proc = spawnWorker(args, options.cwd, { ...process.env, PI_CLI_PATH: piCli });
 
 		let buf = "";
 		let text = "";
@@ -392,11 +323,16 @@ async function runTaskWorker(options: {
 		let turnCount = 0;
 		const toolCalls: { name: string; preview: string }[] = [];
 		let finished = false;
+		let apiError = "";
 
 		const finish = (result: { status: "done" | "error"; exitCode: number; text: string; error?: string }) => {
 			if (finished) return;
 			finished = true;
 			clearTimeout(timeoutId);
+			options.signal?.removeEventListener("abort", cancel);
+			const outcome = result.status === "done" ? (text ? "success" : "tool-only")
+				: result.error === "Task timed out" ? "timeout" : result.error === "Task cancelled by user" ? "cancelled" : "error";
+			stats.finish(outcome, Date.now() - start, undefined, accessFailure(result.error ?? "") ? "access_denied" : outcome);
 			resolve({
 				status: result.status,
 				exitCode: result.exitCode,
@@ -409,10 +345,15 @@ async function runTaskWorker(options: {
 			});
 		};
 
-		const timeoutId = setTimeout(() => {
-			try { proc.kill(); } catch {}
-			finish({ status: "error", exitCode: -1, text, error: "Task timed out" });
-		}, options.timeoutMs);
+		let stopping: string | undefined;
+		const stop = (reason: string) => {
+			if (finished || stopping) return;
+			stopping = reason;
+			killProcess(proc);
+			scheduleForceKill(proc);
+		};
+		const cancel = () => stop("Task cancelled by user");
+		const timeoutId = setTimeout(() => stop("Task timed out"), options.timeoutMs);
 
 		proc.stdout?.setEncoding("utf-8");
 		proc.stdout?.on("data", (chunk: string) => {
@@ -423,7 +364,9 @@ async function runTaskWorker(options: {
 				if (!line.trim()) continue;
 				try {
 					const ev = JSON.parse(line);
+					stats.observe(ev);
 					if (ev.type === "message_end" && ev.message?.role === "assistant") {
+						apiError = ev.message.errorMessage || (ev.message.stopReason === "error" ? "Model error" : "");
 						turnCount++;
 						for (const p of (ev.message.content || [])) {
 							if (p.type === "text") text += p.text || "";
@@ -444,7 +387,9 @@ async function runTaskWorker(options: {
 			if (buf.trim()) {
 				try {
 					const ev = JSON.parse(buf);
+					stats.observe(ev);
 					if (ev.type === "message_end" && ev.message?.role === "assistant") {
+						apiError = ev.message.errorMessage || (ev.message.stopReason === "error" ? "Model error" : "");
 						turnCount++;
 						for (const p of (ev.message.content || [])) {
 							if (p.type === "text") text += p.text || "";
@@ -453,15 +398,13 @@ async function runTaskWorker(options: {
 					}
 				} catch {}
 			}
-			const normalizedText = text || stderr.trim();
-			finish({ status: code === 0 ? "done" : "error", exitCode: code ?? -1, text: normalizedText, error: code === 0 ? undefined : (stderr.trim() || "Task failed") });
+			const error = stopping || apiError || (code === 0 ? undefined : stderr.trim() || "Task failed");
+			finish({ status: error ? "error" : "done", exitCode: code ?? -1, text, error });
 		});
 
 		proc.on("error", (err) => finish({ status: "error", exitCode: -1, text, error: err.message }));
-		options.signal?.addEventListener("abort", () => {
-			try { proc.kill(); } catch {}
-			finish({ status: "error", exitCode: -1, text, error: "Task cancelled by user" });
-		}, { once: true });
+		options.signal?.addEventListener("abort", cancel, { once: true });
+		if (options.signal?.aborted) cancel();
 	});
 }
 
@@ -650,7 +593,7 @@ export default function baseTools(pi: ExtensionAPI) {
 		}, { placement: "belowEditor" });
 	};
 
-	pi.on("before_agent_start", async (event) => ({ systemPrompt: event.systemPrompt + "\n\n" + buildToolGuidance(allowedTools) }));
+	if (!allowedTools) pi.on("before_agent_start", async (event) => ({ systemPrompt: event.systemPrompt + "\n\n" + TOOL_GUIDANCE }));
 	pi.on("session_start", async (_e, ctx) => { reconstructTodoState(ctx); ctx.ui.notify("BaseTools (Extended) Loaded", "info"); });
 	pi.on("session_switch", async (_e, ctx) => reconstructTodoState(ctx));
 	pi.on("session_fork", async (_e, ctx) => reconstructTodoState(ctx));
@@ -769,12 +712,9 @@ export default function baseTools(pi: ExtensionAPI) {
 
 			const descriptions = tasks.length > 0 ? tasks : [description];
 			const parallelCount = Math.min(Math.max(1, Math.floor(params.max_parallel ?? TASK_BATCH_DEFAULT_PARALLEL)), TASK_BATCH_MAX_PARALLEL, descriptions.length);
-			const tools = params.tools || "read,bash,grep,find,ls";
-			const rawTier = typeof (params as any).tier === "string" ? (params as any).tier.trim().toLowerCase() : "";
-			const taskTier = rawTier === "high" || rawTier === "medium" || rawTier === "low"
-				? rawTier as ModelTier
-				: undefined;
-			const parentModel = currentModelString(ctx.model);
+			const names = (params.tools ?? "read,grep,find,ls").split(",").map(name => name.trim());
+			if (getBuiltinTools(names).length !== names.length) return invalidArgument("Unknown task tools.", "Use exact built-in names.").toToolResult();
+			const tools = names.join(",");
 			const details: TaskDetails = {
 				description: description || undefined,
 				taskCount: descriptions.length,
@@ -828,13 +768,17 @@ export default function baseTools(pi: ExtensionAPI) {
 						const index = nextIndex++;
 						if (index >= descriptions.length) return;
 						const worker = details.workerResults![index];
-						const result = await runTaskWorker({
+						const route = await planRoute(ctx, params, names);
+						if (signal?.aborted) return;
+						if (!(route instanceof ToolContractError)) worker.route = route;
+						const result = route instanceof ToolContractError ? {
+							status: "error" as const, exitCode: -1, elapsed: 0, turnCount: 0, toolCalls: [], outputPreview: "", text: "", error: route.message,
+						} : await runTaskWorker({
 							description: descriptions[index],
 							tools,
 							cwd: ctx.cwd,
 							timeoutMs,
-							model: taskTier ? undefined : parentModel,
-							tier: taskTier,
+							route,
 							signal,
 							onUpdate: (snapshot) => {
 								worker.turnCount = snapshot.turnCount;
@@ -847,6 +791,7 @@ export default function baseTools(pi: ExtensionAPI) {
 							},
 						});
 
+						if (worker.route && accessFailure(result.error ?? "")) blockRoute(ctx, worker.route.model);
 						worker.status = result.status;
 						worker.exitCode = result.exitCode;
 						worker.elapsed = result.elapsed;
@@ -878,6 +823,7 @@ export default function baseTools(pi: ExtensionAPI) {
 			}
 
 			details.elapsed = Date.now() - start;
+			if (signal?.aborted) return {content: [{type: "text", text: "Task cancelled; inspect any partial effects."}], details: { ...details, status: "error" }, isError: true};
 			details.status = details.failedCount > 0 ? "error" : "done";
 			details.exitCode = details.failedCount > 0 ? 1 : 0;
 			details.truncated = (details.workerResults || []).some((worker) => worker.truncated === true);
