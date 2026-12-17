@@ -6,22 +6,7 @@
   "prompts": [
     "../.claude/commands"
   ],
-  "extensions": [
-    "~/Projects/dvabota/Pi/extensions/base/base-tools.ts",
-    "-~/Projects/dvabota/Pi/extensions/base/base-tools.ts",
-    "~/Projects/dvabota/Pi/extensions/base/base-agents.ts",
-    "-~/Projects/dvabota/Pi/extensions/base/base-agents.ts",
-    "../extensions/base/base-tools.ts",
-    "../extensions/base/base-agents.ts"
-  ],
-  "packages": [
-    {
-      "source": "git:github.com/DietrichGebert/ponytail",
-      "autoload": false,
-      "extensions": ["-pi-extension/index.js"],
-      "skills": ["-skills/ponytail/SKILL.md"]
-    }
-  ],
+  "extensions": [],
   "enabledModels": [
     "cpamc/gpt-6.2-sol",
     "cpamc/gpt-6.1-terra",
